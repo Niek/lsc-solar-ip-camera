@@ -5,6 +5,7 @@ stock Wi-Fi, recording and Tuya operation.
 
 | | 1K (`3222494`) | 2K (`3225729`) |
 | --- | --- | --- |
+| Box | <a href="assets/camera-1k.png"><img src="assets/camera-1k.png" alt="LSC Smart Solar IP Camera 1K box" width="120"></a> | <a href="assets/camera-2k.png"><img src="assets/camera-2k.png" alt="LSC Smart Solar IP Camera 2K box" width="120"></a> |
 | Board | Ingenic T23, MIPS | Anyka AK3918AV130, ARM |
 | RTSP over TCP | `rtsp://CAMERA_IP:8554/main_ch` | `rtsp://CAMERA_IP:8554/live` |
 | ONVIF | Discovery, video, snapshots and motion | Discovery and video profile |
