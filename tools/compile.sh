@@ -61,6 +61,7 @@ fi
 # smolrtsp with only H.264, built from its sources like its CMake project does.
 smol="$SOURCE_ROOT/smolrtsp"
 smol_flags="-std=gnu99 -Os -ffunction-sections -fdata-sections -ftrack-macro-expansion=0
+  -ffile-prefix-map=$SOURCE_ROOT/=
   -DSMOLRTSP_WITH_H264 -I$smol/include -I$SOURCE_ROOT/slice99
   -I$SOURCE_ROOT/metalang99/include -I$SOURCE_ROOT/datatype99 -I$SOURCE_ROOT/interface99"
 smol_objects=
