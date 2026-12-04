@@ -92,10 +92,10 @@ def push_scp(files: list[tuple[Path, str]], sd_root: str, camera_ip: str, port: 
         lock = "/tmp/lsc-camera-update.lock"
         apply = [
             f'mkdir {lock} || {{ echo "Another camera update is being applied" >&2; exit 1; }}',
-            f"trap 'rmdir {lock}' EXIT",
+            f"trap 'rm -rf {lock}' EXIT",
             *checks,
             *install,
-            f"rmdir {stage}",
+            f"rm -rf {stage}",
             "sync",
             "echo live-push-done",
         ]

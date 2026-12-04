@@ -542,6 +542,11 @@ static void handle_client(int client_fd, const struct sockaddr_in *peer) {
     free(body);
 }
 
+/* Interrupts accept() so exited children are reaped without waiting for a client. */
+static void on_child_exit(int sig) {
+    (void)sig;
+}
+
 static void set_client_timeouts(int fd) {
     struct timeval tv;
 
@@ -556,12 +561,16 @@ int main(int argc, char **argv) {
     int listen_fd;
     int opt = 1;
     struct sockaddr_in addr;
+    struct sigaction child_action;
 
     if (argc != 1) {
         fprintf(stderr, "usage: %s\n", argv[0]);
         return 2;
     }
 
+    memset(&child_action, 0, sizeof(child_action));
+    child_action.sa_handler = on_child_exit;
+    sigaction(SIGCHLD, &child_action, NULL);
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
@@ -589,8 +598,13 @@ int main(int argc, char **argv) {
     for (;;) {
         struct sockaddr_in peer;
         socklen_t peer_len = sizeof(peer);
-        int client_fd = accept(listen_fd, (struct sockaddr *)&peer, &peer_len);
+        int client_fd;
         pid_t pid;
+
+        while (waitpid(-1, NULL, WNOHANG) > 0) {
+            active_clients--;
+        }
+        client_fd = accept(listen_fd, (struct sockaddr *)&peer, &peer_len);
 
         if (client_fd < 0) {
             if (errno == EINTR) {
@@ -600,9 +614,6 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        while (waitpid(-1, NULL, WNOHANG) > 0) {
-            active_clients--;
-        }
         if (active_clients >= MAX_CLIENTS) {
             send_response(client_fd, "503 Service Unavailable", "text/plain", "server busy\n");
             close(client_fd);
@@ -612,6 +623,7 @@ int main(int argc, char **argv) {
         pid = fork();
         if (pid == 0) {
             close(listen_fd);
+            signal(SIGCHLD, SIG_DFL);
             set_client_timeouts(client_fd);
             /* A request that is still running after this is killed by SIGALRM. */
             alarm(REQUEST_TIMEOUT_SECONDS);
