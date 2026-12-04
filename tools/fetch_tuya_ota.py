@@ -3,7 +3,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["tuya-mobile==1.2.0"]
 # ///
-"""Download a Smart Life camera OTA. Never tells the camera to install it."""
+"""Download a Smart Life camera OTA. Read-only by default; never requests installation."""
 import argparse
 import asyncio
 import base64
@@ -44,9 +44,61 @@ def debug_channel(channel):
         "type", "typeDesc", "currentVersion", "version", "upgradeStatus",
         "upgradeMode", "upgradeType", "devType", "canUpgrade", "remind",
         "hasMore", "fileSize", "size", "md5", "url", "httpsUrl", "cdnUrl",
+        "firmwareKey", "diffOta",
     )
     return {key: channel[key] for key in fields if key in channel
             and (channel[key] is None or isinstance(channel[key], (str, int, float, bool)))}
+
+
+def download_url(offer):
+    urls = [offer.get(key) for key in ("httpsUrl", "cdnUrl", "url")]
+    urls = [url for url in urls if isinstance(url, str) and url]
+    return next((url for url in urls if url.startswith("https://")), next(iter(urls), None))
+
+
+def full_download_url(offer):
+    url = download_url(offer)
+    if url and url.startswith("https://") and offer.get("diffOta") in (None, False, 0, "false", "0"):
+        return url
+    return None
+
+
+async def query_ota(client, device_id, debug=False):
+    """Try current/legacy app metadata, then the device query, without reporting a version."""
+    current, offer, queries = None, {}, []
+    for api, version in (("m.thing.firmware.upgrade.info.get", "1.1"),
+                         ("thing.m.device.upgrade.info", "1.2")):
+        record = {"api": api, "apiVersion": version}
+        try:
+            metadata = unwrap(await client._call(api, {"devId": device_id}, version=version))
+            channels = metadata if isinstance(metadata, list) else [metadata] if metadata else []
+            record["channels"] = [debug_channel(channel) for channel in channels]
+            for channel in channels:
+                if not isinstance(channel, dict) or str(channel.get("type")) != "0":
+                    continue
+                current = current or channel.get("currentVersion")
+                if not offer and full_download_url(channel):
+                    offer = channel
+        except Exception as error:
+            # API errors may contain signed requests or account data.
+            record["errorType"] = type(error).__name__
+        queries.append(record)
+        if offer and not debug:
+            return current, offer, queries
+
+    record = {"api": "tuya.device.upgrade.get", "apiVersion": "4.4"}
+    try:
+        credentials = await client.get_device_credentials(device_id)
+        candidate = await device_call(client, device_id, credentials.sec_key,
+                                      record["api"], record["apiVersion"], {"type": 0})
+        record["channels"] = [debug_channel(candidate)] if candidate else []
+        if (isinstance(candidate, dict) and str(candidate.get("type", 0)) == "0"
+                and not offer and full_download_url(candidate)):
+            offer = candidate
+    except Exception as error:
+        record["errorType"] = type(error).__name__
+    queries.append(record)
+    return current, offer, queries
 
 
 async def device_call(client, device_id, key, action, version, body):
@@ -141,26 +193,20 @@ async def run(args):
         device_id = device["device_id"]
         if journal.exists():
             await fallback(client, device_id, None, journal)
-        metadata = unwrap(await client._call(
-            "thing.m.device.upgrade.info", {"devId": device_id}, version="1.2"))
-        channels = metadata if isinstance(metadata, list) else [metadata]
+        current, offer, queries = await query_ota(client, device_id, args.debug)
         if args.debug:
-            print(json.dumps({
-                "api": "thing.m.device.upgrade.info",
-                "apiVersion": "1.2",
-                "channels": [debug_channel(c) for c in channels] if metadata is not None else [],
-            }, indent=2))
+            print(json.dumps({"queries": queries}, indent=2))
             return
-        offer = next((c for c in channels if isinstance(c, dict) and c.get("type") == 0), {})
-        current = offer.get("currentVersion")
         print(f"Current firmware: {current or 'unknown'}")
-        if not (offer.get("httpsUrl") or offer.get("url")):
+        if not offer and args.allow_version_report:
             offer = await fallback(client, device_id, current, journal) or {}
-        url = offer.get("httpsUrl") or offer.get("url")
+        url = full_download_url(offer)
         if not url:
-            raise Error("Tuya offered no OTA, even with an older version report.")
-        if not url.startswith("https://"):
-            raise Error("Tuya did not return an HTTPS download URL.")
+            if args.allow_version_report:
+                raise Error("Tuya offered no complete OTA over HTTPS, even with an older version report.")
+            raise Error("No complete OTA download over HTTPS found; reported version unchanged. "
+                        "Use --debug for query results. The optional --allow-version-report "
+                        "workaround temporarily reports an older version; it is not a firmware archive.")
         version = str(offer.get("version", "unknown"))
         target = args.output / ("firmware-" + re.sub(r"[^\w.-]", "_", version) + ".bin")
         if target.exists():
@@ -188,8 +234,10 @@ def main():
                         help="account country calling code, e.g. 31")
     parser.add_argument("--device", help="device ID (otherwise choose from the account's device list)")
     parser.add_argument("--output", type=Path, default=Path("build/ota"))
+    parser.add_argument("--allow-version-report", action="store_true",
+                        help="if read-only queries find no URL, temporarily report the previous patch version")
     parser.add_argument("--debug", action="store_true",
-                        help="print firmware metadata and URLs for all channels; do not change versions or download")
+                        help="print read-only app/device query results for all channels; do not change versions or download")
     args = parser.parse_args()
     try:
         asyncio.run(run(args))
