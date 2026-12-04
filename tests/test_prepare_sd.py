@@ -101,7 +101,9 @@ class PrepareSdTests(unittest.TestCase):
                 card = Path(directory) / model
                 self.prepare(model, card)
                 config = (card / "custom/onvif/onvif_simple_server.conf").read_text()
+                self.assertIn("name=Profile_0\nwidth=", config)
                 self.assertIn("url=rtsp://%s:8554/main_ch\n", config)
+                self.assertEqual("sub_ch" in config, model == "2k")
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
     def test_camera_scripts_pass_shellcheck(self):

@@ -7,17 +7,20 @@ stock Wi-Fi, recording and Tuya operation.
 | --- | --- | --- |
 | Box | <a href="assets/camera-1k.png"><img src="assets/camera-1k.png" alt="LSC Smart Solar IP Camera 1K box" width="120"></a> | <a href="assets/camera-2k.png"><img src="assets/camera-2k.png" alt="LSC Smart Solar IP Camera 2K box" width="120"></a> |
 | Board | Ingenic T23, MIPS | Anyka AK3918AV130, ARM |
-| RTSP | `rtsp://CAMERA_IP:8554/main_ch` | `rtsp://CAMERA_IP:8554/main_ch` |
-| ONVIF | Discovery, video, snapshots and motion | Discovery and video profile |
+| RTSP | `rtsp://CAMERA_IP:8554/main_ch` (1920×1080) | `rtsp://CAMERA_IP:8554/main_ch` (2304×1296), `/sub_ch` (640×360) |
+| ONVIF | Discovery, video, snapshots and motion | Discovery and main and sub video profiles |
 | Shell | SSH on `22`, root without password | SSH on `22`, root without password |
 | First boot from stock | SD card with firmware-specific setup files | SD card using the stock SD startup hook |
 | Toolkit updates | SD card or SCP | SD card or SCP |
 
 ONVIF uses `http://CAMERA_IP:8899/onvif/device_service` and `admin` / `admin` on
 both models. Use the camera services on a trusted LAN. Both models run the
-same RTSP server for up to four clients, over TCP or UDP, and also offer raw
-H.264 on TCP `8555`. The 1K streams 1920×1080 and the 2K 2304×1296. The server
-ignores the URL path, so older 2K setups using `/live` keep working.
+same RTSP server for up to four clients, over TCP or UDP, and also offer the
+main stream as raw H.264 on TCP `8555`. Any path other than `/sub_ch` serves the
+main stream, so older 2K setups using `/live` keep working. The 2K's
+sub-stream has much smaller frames, which arrive sooner over weak Wi-Fi. The 1K
+firmware has a 640×360 encoder too, and `/sub_ch` reads it, but that path is not
+yet tested on a camera or listed in ONVIF.
 
 ## Install or update the toolkit
 
@@ -161,11 +164,11 @@ camera startup scripts live in `tools/src/*.sh`; `prepare_sd.py` copies them
 and writes the power setting to `custom/config.sh`.
 
 `tools/src/rtsp_server.c` serves both models. On the 1K it reads the H.264 that
-the stock app writes to `/mnt/mountdir/dump.bs` while that file exists. On the
-2K the stock `app_media` sends every encoded frame to `app_boot` over TCP
-`127.0.0.1:5002`; each client process captures that loopback traffic with a
-packet socket and rebuilds the main-channel frames, without touching the stock
-processes.
+the stock app writes to `/mnt/mountdir/dump.bs` (main) or `dump1.bs` (sub) while
+that file exists. On the 2K the stock `app_media` sends every encoded frame of
+both channels to `app_boot` over TCP `127.0.0.1:5002`; each client process
+captures that loopback traffic with a packet socket and rebuilds the frames of
+the channel it serves, without touching the stock processes.
 
 ## Credits
 

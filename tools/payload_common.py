@@ -81,14 +81,18 @@ adv_enable_media2=0
 adv_fault_if_unknown=0
 adv_fault_if_set=0
 adv_synology_nvr=0
-name=Profile_0
-width={spec.width}
-height={spec.height}
-url=rtsp://%s:8554/main_ch
 """
-    if model == "1k":
-        config += "snapurl=http://%s:8899/snapshot.jpg\n"
-    config += "type=H264\naudio_encoder=NONE\naudio_decoder=NONE\nptz=0\n"
+    # The 1K firmware has a 640x360 encoder too (dump1.bs); advertise it once
+    # it has been checked on a camera.
+    profiles = [(spec.width, spec.height, "main_ch")]
+    if model == "2k":
+        profiles.append((640, 360, "sub_ch"))
+    for index, (width, height, path) in enumerate(profiles):
+        config += f"name=Profile_{index}\nwidth={width}\nheight={height}\nurl=rtsp://%s:8554/{path}\n"
+        if model == "1k":
+            config += "snapurl=http://%s:8899/snapshot.jpg\n"
+        config += "type=H264\naudio_encoder=NONE\naudio_decoder=NONE\n"
+    config += "ptz=0\n"
     if model == "1k":
         config += """events=3
 topic=tns1:VideoSource/MotionAlarm

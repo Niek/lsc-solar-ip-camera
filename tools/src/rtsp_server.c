@@ -1,9 +1,12 @@
 /*
  * RTSP (port 8554) and raw Annex-B H.264 (port 8555) server for both cameras.
- * The request path is ignored, so /main_ch and older URLs such as /live work.
+ * A path containing "sub_ch" selects the 640x360 sub-stream; any other path is
+ * the main stream, so /main_ch and older URLs such as /live work. The raw port
+ * serves the main stream.
  *
  * Video source, chosen at build time:
- * - 1K (Ingenic T23): the stock app appends H.264 to dump.bs while it exists.
+ * - 1K (Ingenic T23): the stock app appends each encoder's H.264 to dump.bs
+ *   (main) or dump1.bs (sub) while that file exists.
  * - 2K (Anyka AK3918, -DSOURCE_AK3918): app_media streams media to app_boot
  *   over TCP 127.0.0.1:5002; each client process captures that loopback
  *   traffic passively and rebuilds the main channel's frames.
@@ -47,7 +50,6 @@
 #define AK_FRAGMENT_COUNT_MAX 128
 #define AK_MEDIA_HEADER 24
 #define AK_TYPE_VIDEO 0x1000
-#define AK_MAIN_CHANNEL 0
 #define AK_MESSAGE_MAX (1024 * 1024)
 #define AK_STREAM_BUFFER (128 * 1024)
 #define AK_PACKET_MAX 65600
@@ -61,11 +63,15 @@
 #define DUMP_DIR "/mnt/mountdir"
 #define DUMP_PATH "/mnt/mountdir/dump.bs"
 #define DUMP_NEW_PATH "/mnt/mountdir/dump.bs.new"
+#define DUMP1_PATH "/mnt/mountdir/dump1.bs"
+#define DUMP1_NEW_PATH "/mnt/mountdir/dump1.bs.new"
 #define ROTATE_LOCK_PATH "/tmp/stone_dump_relay.rotate.lock"
 #define ROTATE_AFTER (512 * 1024)
 /* stone reopens dump.bs per write; give a write that raced a rotation time to land. */
 #define ROTATE_DRAIN_MS 200
 #define MAX_CLIENTS 4
+#define MAIN_CHANNEL 0
+#define SUB_CHANNEL 1
 #define MOTION_FILE "/tmp/onvif_notify_server/motion_alarm"
 #define MOTION_LOG "/tmp/mnt/sdcard/logs/video_motion.log"
 #define MOTION_LOCK_PATH "/tmp/stone_dump_relay.motion.lock"
@@ -93,13 +99,16 @@ typedef struct {
     SocketWriter writer;
     SmolRTSP_NalTransport *nal_transport;
     bool started; /* an SPS was sent, so the client can decode what follows */
+    int channel;
 } RtspSink;
 
 /*
- * Follows dump.bs across rotations. A reader keeps its descriptor on the file
- * it started with and drains it before moving to the file now at DUMP_PATH.
+ * Follows a dump file across rotations. A reader keeps its descriptor on the
+ * file it started with and drains it before moving to the file now at path.
  */
 typedef struct {
+    const char *path;
+    const char *new_path;
     int fd;
     off_t offset;
     dev_t dev;
@@ -373,30 +382,22 @@ typedef struct {
 
 #ifndef SOURCE_AK3918
 /*
- * 1K source: dump.bs. Each reader follows it across rotations.
+ * 1K source: dump.bs or dump1.bs. Each reader follows its file across
+ * rotations. stone appends frames only while the file exists: a client
+ * creates the file it reads, and the parent removes both after the last
+ * client exits.
  */
-/* stone appends frames to dump.bs only while the file exists. */
-static void start_dump(void) {
-    int fd;
-
-    mkdir(DUMP_DIR, 0777);
-    fd = open(DUMP_PATH, O_CREAT | O_RDWR, 0666);
-    if (fd < 0) {
-        perror("open dump trigger");
-        return;
-    }
-    close(fd);
-}
-
 static void stop_dump(void) {
     unlink(DUMP_PATH);
     unlink(DUMP_NEW_PATH);
+    unlink(DUMP1_PATH);
+    unlink(DUMP1_NEW_PATH);
 }
 
 static int dump_open(DumpReader *reader, int from_end) {
     struct stat st;
 
-    reader->fd = open(DUMP_PATH, O_RDONLY);
+    reader->fd = open(reader->path, O_RDONLY);
     if (reader->fd < 0) {
         perror("open dump read");
         return -1;
@@ -439,13 +440,13 @@ static void dump_rotate(const DumpReader *reader) {
         return;
     }
     /* Another reader may have rotated first. */
-    if (stat(DUMP_PATH, &st) == 0 && st.st_dev == reader->dev && st.st_ino == reader->ino) {
-        fd = open(DUMP_NEW_PATH, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+    if (stat(reader->path, &st) == 0 && st.st_dev == reader->dev && st.st_ino == reader->ino) {
+        fd = open(reader->new_path, O_CREAT | O_TRUNC | O_WRONLY, 0666);
         if (fd < 0) {
             perror("open new dump");
         } else {
             close(fd);
-            if (rename(DUMP_NEW_PATH, DUMP_PATH) < 0) {
+            if (rename(reader->new_path, reader->path) < 0) {
                 perror("rotate dump");
             }
         }
@@ -472,7 +473,7 @@ static ssize_t dump_read(DumpReader *reader, unsigned char *buf, size_t len) {
         return -1;
     }
 
-    if (stat(DUMP_PATH, &st) < 0) {
+    if (stat(reader->path, &st) < 0) {
         return 0;
     }
     if (st.st_dev == reader->dev && st.st_ino == reader->ino) {
@@ -501,7 +502,18 @@ typedef struct {
 } VideoSource;
 
 /* Start live: SPS and PPS precede every IDR, so playback begins at the next one. */
-static int source_open(VideoSource *src) {
+static int source_open(VideoSource *src, int channel) {
+    int fd;
+
+    src->reader.path = channel == SUB_CHANNEL ? DUMP1_PATH : DUMP_PATH;
+    src->reader.new_path = channel == SUB_CHANNEL ? DUMP1_NEW_PATH : DUMP_NEW_PATH;
+    mkdir(DUMP_DIR, 0777);
+    fd = open(src->reader.path, O_CREAT | O_RDWR, 0666);
+    if (fd < 0) {
+        perror("open dump trigger");
+        return -1;
+    }
+    close(fd);
     return dump_open(&src->reader, 1);
 }
 
@@ -529,7 +541,6 @@ static void source_close(VideoSource *src) {
 #else /* SOURCE_AK3918 */
 
 /* app_media streams continuously, so there is no dump file to manage. */
-static void start_dump(void) {}
 static void stop_dump(void) {}
 
 /*
@@ -542,6 +553,7 @@ static void stop_dump(void) {}
  */
 typedef struct {
     int fd;
+    uint16_t channel;
     unsigned char *packet;
     unsigned char *stream;
     size_t stream_len;
@@ -592,7 +604,7 @@ static void ak_lose_sync(VideoSource *src) {
     src->next_fragment = 0;
 }
 
-/* Adds one fragment; returns 1 when it completes a main-channel video frame. */
+/* Adds one fragment; returns 1 when it completes a video frame of the channel read. */
 static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chunk) {
     uint16_t seq = le16(p + 2);
     uint32_t total = le32(p + 6);
@@ -620,7 +632,7 @@ static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chu
     }
     src->next_fragment = 0;
     if (src->message_len != total || total <= AK_MEDIA_HEADER ||
-        le16(m + 4) != AK_TYPE_VIDEO || le16(m + 6) != AK_MAIN_CHANNEL) {
+        le16(m + 4) != AK_TYPE_VIDEO || le16(m + 6) != src->channel) {
         return 0;
     }
     chunk->data = m + AK_MEDIA_HEADER;
@@ -758,7 +770,7 @@ static void source_close(VideoSource *src) {
     src->packet = src->stream = src->message = NULL;
 }
 
-static int source_open(VideoSource *src) {
+static int source_open(VideoSource *src, int channel) {
     /* Keep incoming IPv4 TCP segments from port 5002; drop the loopback's outgoing copy. */
     static struct sock_filter code[] = {
         BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
@@ -779,6 +791,7 @@ static int source_open(VideoSource *src) {
     int size = AK_SOCKET_BUFFER;
 
     memset(src, 0, sizeof(*src));
+    src->channel = (uint16_t)channel;
     src->packet = malloc(AK_PACKET_MAX);
     src->stream = malloc(AK_STREAM_BUFFER);
     src->message = malloc(AK_MESSAGE_MAX);
@@ -843,7 +856,7 @@ static void relay_raw_client(int cfd) {
     VideoChunk chunk;
 
     printf("raw client connected\n");
-    if (source_open(&source) < 0) {
+    if (source_open(&source, MAIN_CHANNEL) < 0) {
         return;
     }
     while (!client_closed(cfd)) {
@@ -1259,12 +1272,13 @@ static int stream_rtsp_h264(RtspSink *sink) {
     VideoChunk chunk;
     size_t nal_len = 0;
     int motion_lock_fd = -1;
-    int detect_motion = byte_motion_enabled();
+    /* The byte thresholds are tuned for the main stream. */
+    int detect_motion = sink->channel == MAIN_CHANNEL && byte_motion_enabled();
     uint32_t timestamp = (uint32_t)time(NULL) * RTP_CLOCK;
     time_t next_motion_lock_try = 0;
 
     memset(&motion, 0, sizeof(motion));
-    if (source_open(&source) < 0) {
+    if (source_open(&source, sink->channel) < 0) {
         return -1;
     }
 
@@ -1312,6 +1326,19 @@ static int stream_rtsp_h264(RtspSink *sink) {
     return 0;
 }
 
+static int request_channel(const SmolRTSP_Request *req) {
+    CharSlice99 uri = req->start_line.uri;
+    static const char sub[] = "sub_ch";
+    size_t i;
+
+    for (i = 0; i + sizeof(sub) - 1 <= uri.len; i++) {
+        if (memcmp(uri.ptr + i, sub, sizeof(sub) - 1) == 0) {
+            return SUB_CHANNEL;
+        }
+    }
+    return MAIN_CHANNEL;
+}
+
 static void handle_rtsp_client(int cfd, const struct sockaddr_in *peer) {
     char req_buf[4096];
     SmolRTSP_Request req;
@@ -1326,6 +1353,10 @@ static void handle_rtsp_client(int cfd, const struct sockaddr_in *peer) {
         int ret = read_rtsp_request(cfd, req_buf, sizeof(req_buf), &req);
         if (ret <= 0) {
             break;
+        }
+        /* Track URLs extend the stream URL; a session never switches back to main. */
+        if (request_channel(&req) == SUB_CHANNEL) {
+            sink.channel = SUB_CHANNEL;
         }
 
         if (method_is(&req, "OPTIONS")) {
@@ -1364,9 +1395,9 @@ static void handle_rtsp_client(int cfd, const struct sockaddr_in *peer) {
 }
 
 /*
- * Each client runs in its own process. The parent counts them and keeps
- * dump.bs present while any are connected, so a crashed client cannot leave
- * the stock app dumping forever.
+ * Each client runs in its own process. On the 1K the parent counts them and
+ * removes the dump files after the last one exits, so a crashed client cannot
+ * leave the stock app dumping forever.
  */
 static int active_clients;
 
@@ -1388,14 +1419,10 @@ static void accept_client(int sfd, int other_sfd, int raw) {
         return;
     }
     set_client_timeouts(cfd);
-    start_dump();
     pid = fork();
     if (pid < 0) {
         perror("fork");
         close(cfd);
-        if (active_clients == 0) {
-            stop_dump();
-        }
         return;
     }
     if (pid == 0) {
