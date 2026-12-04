@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -22,7 +23,12 @@
 #define RTSP_PORT 8554
 #define DUMP_DIR "/mnt/mountdir"
 #define DUMP_PATH "/mnt/mountdir/dump.bs"
-#define TRUNCATE_AFTER (512 * 1024)
+#define DUMP_NEW_PATH "/mnt/mountdir/dump.bs.new"
+#define ROTATE_LOCK_PATH "/tmp/stone_dump_relay.rotate.lock"
+#define ROTATE_AFTER (512 * 1024)
+/* stone reopens dump.bs per write; give a write that raced a rotation time to land. */
+#define ROTATE_DRAIN_MS 200
+#define MAX_CLIENTS 4
 #define MOTION_FILE "/tmp/onvif_notify_server/motion_alarm"
 #define MOTION_LOG "/tmp/mnt/sdcard/logs/video_motion.log"
 #define MOTION_LOCK_PATH "/tmp/stone_dump_relay.motion.lock"
@@ -40,8 +46,6 @@
 #define MOTION_ABS_DELTA_BYTES 8000U
 #define LISTEN_BACKLOG 8
 #define CLIENT_IO_TIMEOUT_SECONDS 5
-#define STREAM_COUNT_LOCK_PATH "/tmp/stone_dump_relay.stream_count.lock"
-#define STREAM_COUNT_PATH "/tmp/stone_dump_relay.stream_count"
 
 typedef struct {
     int fd;
@@ -52,6 +56,18 @@ typedef struct {
     SocketWriter writer;
     SmolRTSP_NalTransport *nal_transport;
 } RtspSink;
+
+/*
+ * Follows dump.bs across rotations. A reader keeps its descriptor on the file
+ * it started with and drains it before moving to the file now at DUMP_PATH.
+ */
+typedef struct {
+    int fd;
+    off_t offset;
+    dev_t dev;
+    ino_t ino;
+    long long drain_until_ms;
+} DumpReader;
 
 typedef struct {
     unsigned int samples;
@@ -260,74 +276,33 @@ static void set_client_timeouts(int fd) {
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 }
 
-static int lock_count_fd(int fd) {
+static long long monotonic_ms(void) {
+    struct timespec ts;
+
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+static int lock_fd(int fd, int wait) {
     struct flock fl;
+
     memset(&fl, 0, sizeof(fl));
     fl.l_type = F_WRLCK;
     fl.l_whence = SEEK_SET;
-    return fcntl(fd, F_SETLKW, &fl);
+    return fcntl(fd, wait ? F_SETLKW : F_SETLK, &fl);
 }
 
 static int try_lock_motion_fd(void) {
-    struct flock fl;
     int fd = open(MOTION_LOCK_PATH, O_CREAT | O_RDWR, 0666);
 
     if (fd < 0) {
         return -1;
     }
-    memset(&fl, 0, sizeof(fl));
-    fl.l_type = F_WRLCK;
-    fl.l_whence = SEEK_SET;
-    if (fcntl(fd, F_SETLK, &fl) < 0) {
+    if (lock_fd(fd, 0) < 0) {
         close(fd);
         return -1;
     }
     return fd;
-}
-
-static int update_stream_count(int delta) {
-    char buf[32];
-    int lock_fd;
-    int count_fd;
-    int count = 0;
-    ssize_t n;
-
-    lock_fd = open(STREAM_COUNT_LOCK_PATH, O_CREAT | O_RDWR, 0666);
-    if (lock_fd < 0) {
-        perror("open stream count lock");
-        return 1;
-    }
-    if (lock_count_fd(lock_fd) < 0) {
-        perror("stream count lock");
-        close(lock_fd);
-        return 1;
-    }
-
-    count_fd = open(STREAM_COUNT_PATH, O_CREAT | O_RDWR, 0666);
-    if (count_fd >= 0) {
-        n = read(count_fd, buf, sizeof(buf) - 1);
-        if (n > 0) {
-            buf[n] = '\0';
-            count = atoi(buf);
-        }
-    }
-
-    count += delta;
-    if (count < 0) {
-        count = 0;
-    }
-    if (count_fd >= 0) {
-        snprintf(buf, sizeof(buf), "%d\n", count);
-        lseek(count_fd, 0, SEEK_SET);
-        ftruncate(count_fd, 0);
-        if (write(count_fd, buf, strlen(buf)) < 0) {
-            perror("write stream count");
-        }
-        close(count_fd);
-    }
-
-    close(lock_fd);
-    return count;
 }
 
 static int client_closed(int fd) {
@@ -350,115 +325,149 @@ static int client_closed(int fd) {
     return ret == 0 || (ret < 0 && errno != EAGAIN && errno != EINTR);
 }
 
-static int create_trigger(void) {
+/* stone appends frames to dump.bs only while the file exists. */
+static void start_dump(void) {
     int fd;
 
     mkdir(DUMP_DIR, 0777);
     fd = open(DUMP_PATH, O_CREAT | O_RDWR, 0666);
     if (fd < 0) {
         perror("open dump trigger");
-        return -1;
+        return;
     }
     close(fd);
+}
+
+static void stop_dump(void) {
+    unlink(DUMP_PATH);
+    unlink(DUMP_NEW_PATH);
+}
+
+static int dump_open(DumpReader *reader, int from_end) {
+    struct stat st;
+
+    reader->fd = open(DUMP_PATH, O_RDONLY);
+    if (reader->fd < 0) {
+        perror("open dump read");
+        return -1;
+    }
+    if (fstat(reader->fd, &st) < 0) {
+        perror("fstat dump");
+        close(reader->fd);
+        reader->fd = -1;
+        return -1;
+    }
+    reader->dev = st.st_dev;
+    reader->ino = st.st_ino;
+    reader->offset = from_end ? st.st_size : 0;
+    reader->drain_until_ms = 0;
     return 0;
 }
 
-static int reopen_dump(int old_fd) {
-    int fd;
-
-    if (old_fd >= 0) {
-        close(old_fd);
+static void dump_close(DumpReader *reader) {
+    if (reader->fd >= 0) {
+        close(reader->fd);
+        reader->fd = -1;
     }
-    fd = open(DUMP_PATH, O_RDONLY);
-    if (fd < 0) {
-        perror("open dump read");
-    }
-    return fd;
 }
 
-static int truncate_dump(int old_fd) {
+/*
+ * Replace dump.bs with an empty file in one rename, so the path always exists
+ * and frames written to the old file stay readable through open descriptors.
+ */
+static void dump_rotate(const DumpReader *reader) {
+    struct stat st;
+    int lock;
     int fd;
 
-    if (old_fd >= 0) {
-        close(old_fd);
+    lock = open(ROTATE_LOCK_PATH, O_CREAT | O_RDWR, 0666);
+    if (lock < 0 || lock_fd(lock, 1) < 0) {
+        perror("dump rotate lock");
+        if (lock >= 0) {
+            close(lock);
+        }
+        return;
     }
-    fd = open(DUMP_PATH, O_WRONLY | O_TRUNC);
-    if (fd >= 0) {
-        close(fd);
+    /* Another reader may have rotated first. */
+    if (stat(DUMP_PATH, &st) == 0 && st.st_dev == reader->dev && st.st_ino == reader->ino) {
+        fd = open(DUMP_NEW_PATH, O_CREAT | O_TRUNC | O_WRONLY, 0666);
+        if (fd < 0) {
+            perror("open new dump");
+        } else {
+            close(fd);
+            if (rename(DUMP_NEW_PATH, DUMP_PATH) < 0) {
+                perror("rotate dump");
+            }
+        }
     }
-    return reopen_dump(-1);
+    close(lock);
+}
+
+/* Returns bytes read, 0 when no new data is available yet, or -1 on error. */
+static ssize_t dump_read(DumpReader *reader, unsigned char *buf, size_t len) {
+    struct stat st;
+    ssize_t n;
+    long long now;
+
+    n = pread(reader->fd, buf, len, reader->offset);
+    if (n > 0) {
+        reader->offset += n;
+        return n;
+    }
+    if (n < 0) {
+        if (errno == EINTR) {
+            return 0;
+        }
+        perror("pread");
+        return -1;
+    }
+
+    if (stat(DUMP_PATH, &st) < 0) {
+        return 0;
+    }
+    if (st.st_dev == reader->dev && st.st_ino == reader->ino) {
+        if (reader->offset >= ROTATE_AFTER) {
+            dump_rotate(reader);
+        }
+        return 0;
+    }
+
+    /* The file was rotated: drain late writes, then follow the new file. */
+    now = monotonic_ms();
+    if (reader->drain_until_ms == 0) {
+        reader->drain_until_ms = now + ROTATE_DRAIN_MS;
+        return 0;
+    }
+    if (now < reader->drain_until_ms) {
+        return 0;
+    }
+    dump_close(reader);
+    return dump_open(reader, 0) < 0 ? -1 : 0;
 }
 
 static void relay_raw_client(int cfd) {
     unsigned char buf[8192];
-    int dfd = -1;
-    off_t offset = 0;
+    DumpReader reader;
 
     printf("raw client connected\n");
-    if (create_trigger() < 0) {
+    if (dump_open(&reader, 1) < 0) {
         return;
     }
-    update_stream_count(1);
-    dfd = reopen_dump(-1);
-    if (dfd < 0) {
-        if (update_stream_count(-1) == 0) {
-            unlink(DUMP_PATH);
-        }
-        return;
-    }
-
     while (!client_closed(cfd)) {
-        struct stat st;
+        ssize_t n = dump_read(&reader, buf, sizeof(buf));
 
-        if (stat(DUMP_PATH, &st) < 0) {
+        if (n < 0) {
+            break;
+        }
+        if (n == 0) {
             usleep(20000);
             continue;
         }
-        if (st.st_size < offset) {
-            offset = 0;
-            dfd = reopen_dump(dfd);
-            if (dfd < 0) {
-                break;
-            }
+        if (send_all(cfd, buf, (size_t)n) < 0) {
+            break;
         }
-        if (st.st_size > offset) {
-            ssize_t want = st.st_size - offset;
-            ssize_t n;
-            if (want > (ssize_t)sizeof(buf)) {
-                want = (ssize_t)sizeof(buf);
-            }
-            n = pread(dfd, buf, (size_t)want, offset);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                perror("pread");
-                break;
-            }
-            if (n > 0) {
-                if (send_all(cfd, buf, (size_t)n) < 0) {
-                    break;
-                }
-                offset += n;
-            }
-            if (offset >= TRUNCATE_AFTER && offset >= st.st_size) {
-                dfd = truncate_dump(dfd);
-                if (dfd < 0) {
-                    break;
-                }
-                offset = 0;
-            }
-            continue;
-        }
-        usleep(20000);
     }
-
-    if (dfd >= 0) {
-        close(dfd);
-    }
-    if (update_stream_count(-1) == 0) {
-        unlink(DUMP_PATH);
-    }
+    dump_close(&reader);
     printf("raw client disconnected\n");
 }
 
@@ -842,99 +851,54 @@ static int stream_rtsp_h264(RtspSink *sink) {
     unsigned char read_buf[8192];
     unsigned char nal_buf[NAL_BUFFER_SIZE];
     MotionDetector motion;
+    DumpReader reader;
     size_t nal_len = 0;
-    int dfd = -1;
     int motion_lock_fd = -1;
     int detect_motion = byte_motion_enabled();
-    off_t offset = 0;
     uint32_t timestamp = (uint32_t)time(NULL) * RTP_CLOCK;
     time_t next_motion_lock_try = 0;
 
     memset(&motion, 0, sizeof(motion));
-    if (create_trigger() < 0) {
-        return -1;
-    }
-    update_stream_count(1);
-    dfd = reopen_dump(-1);
-    if (dfd < 0) {
-        if (update_stream_count(-1) == 0) {
-            unlink(DUMP_PATH);
-        }
+    /* Start live: SPS and PPS precede every IDR, so playback begins at the next one. */
+    if (dump_open(&reader, 1) < 0) {
         return -1;
     }
 
     while (!rtsp_stream_control(sink)) {
-        struct stat st;
+        ssize_t n = dump_read(&reader, read_buf, sizeof(read_buf));
 
-        if (stat(DUMP_PATH, &st) < 0) {
+        if (n < 0) {
+            break;
+        }
+        if (n == 0) {
             usleep(20000);
             continue;
         }
-        if (st.st_size < offset) {
-            offset = 0;
-            dfd = reopen_dump(dfd);
-            if (dfd < 0) {
-                break;
+        if (nal_len + (size_t)n > sizeof(nal_buf)) {
+            fprintf(stderr, "NAL parser buffer overflow; resyncing\n");
+            nal_len = 0;
+        }
+        memcpy(nal_buf + nal_len, read_buf, (size_t)n);
+        nal_len += (size_t)n;
+        if (detect_motion && motion_lock_fd < 0) {
+            time_t now = time(NULL);
+            if (now >= next_motion_lock_try) {
+                motion_lock_fd = try_lock_motion_fd();
+                next_motion_lock_try = now + 1;
             }
         }
-        if (st.st_size > offset) {
-            ssize_t want = st.st_size - offset;
-            ssize_t n;
-
-            if (want > (ssize_t)sizeof(read_buf)) {
-                want = (ssize_t)sizeof(read_buf);
-            }
-            n = pread(dfd, read_buf, (size_t)want, offset);
-            if (n < 0) {
-                if (errno == EINTR) {
-                    continue;
-                }
-                perror("pread");
-                break;
-            }
-            if (n > 0) {
-                if (nal_len + (size_t)n > sizeof(nal_buf)) {
-                    fprintf(stderr, "NAL parser buffer overflow; resyncing\n");
-                    nal_len = 0;
-                }
-                memcpy(nal_buf + nal_len, read_buf, (size_t)n);
-                nal_len += (size_t)n;
-                offset += n;
-                if (detect_motion && motion_lock_fd < 0) {
-                    time_t now = time(NULL);
-                    if (now >= next_motion_lock_try) {
-                        motion_lock_fd = try_lock_motion_fd();
-                        next_motion_lock_try = now + 1;
-                    }
-                }
-                if (process_nal_buffer(sink, detect_motion && motion_lock_fd >= 0 ? &motion : NULL,
-                                       nal_buf, &nal_len, &timestamp) < 0) {
-                    break;
-                }
-            }
-            if (offset >= TRUNCATE_AFTER && offset >= st.st_size && nal_len < 4096) {
-                dfd = truncate_dump(dfd);
-                if (dfd < 0) {
-                    break;
-                }
-                offset = 0;
-            }
-            continue;
+        if (process_nal_buffer(sink, detect_motion && motion_lock_fd >= 0 ? &motion : NULL,
+                               nal_buf, &nal_len, &timestamp) < 0) {
+            break;
         }
-        usleep(20000);
     }
 
-    if (dfd >= 0) {
-        close(dfd);
-    }
+    dump_close(&reader);
     if (detect_motion && motion_lock_fd >= 0 && motion.active) {
         set_motion_file(0, 0, motion.ema_q8 >> 8);
     }
     if (motion_lock_fd >= 0) {
         close(motion_lock_fd);
-    }
-    if (update_stream_count(-1) == 0) {
-        unlink(DUMP_PATH);
     }
     return 0;
 }
@@ -990,23 +954,14 @@ static void handle_rtsp_client(int cfd, const struct sockaddr_in *peer) {
     printf("smolrtsp client disconnected\n");
 }
 
-static void accept_raw(int sfd) {
-    struct sockaddr_in peer;
-    socklen_t peer_len = sizeof(peer);
-    int cfd = accept(sfd, (struct sockaddr *)&peer, &peer_len);
+/*
+ * Each client runs in its own process. The parent counts them and keeps
+ * dump.bs present while any are connected, so a crashed client cannot leave
+ * the stock app dumping forever.
+ */
+static int active_clients;
 
-    if (cfd < 0) {
-        if (errno != EINTR) {
-            perror("accept");
-        }
-        return;
-    }
-    set_client_timeouts(cfd);
-    relay_raw_client(cfd);
-    close(cfd);
-}
-
-static void accept_rtsp(int sfd) {
+static void accept_client(int sfd, int other_sfd, int raw) {
     struct sockaddr_in peer;
     socklen_t peer_len = sizeof(peer);
     int cfd = accept(sfd, (struct sockaddr *)&peer, &peer_len);
@@ -1018,20 +973,51 @@ static void accept_rtsp(int sfd) {
         }
         return;
     }
+    if (active_clients >= MAX_CLIENTS) {
+        fprintf(stderr, "refusing client: %d already connected\n", active_clients);
+        close(cfd);
+        return;
+    }
     set_client_timeouts(cfd);
+    start_dump();
     pid = fork();
     if (pid < 0) {
         perror("fork");
         close(cfd);
+        if (active_clients == 0) {
+            stop_dump();
+        }
         return;
     }
     if (pid == 0) {
         close(sfd);
-        handle_rtsp_client(cfd, &peer);
+        close(other_sfd);
+        if (raw) {
+            relay_raw_client(cfd);
+        } else {
+            handle_rtsp_client(cfd, &peer);
+        }
         close(cfd);
         _exit(0);
     }
+    active_clients++;
     close(cfd);
+}
+
+static void reap_clients(void) {
+    int had_clients = active_clients > 0;
+
+    while (waitpid(-1, NULL, WNOHANG) > 0) {
+        if (active_clients > 0) {
+            active_clients--;
+        }
+    }
+    if (had_clients && active_clients == 0) {
+        stop_dump();
+        if (byte_motion_enabled()) {
+            unlink(MOTION_FILE);
+        }
+    }
 }
 
 int main(void) {
@@ -1039,12 +1025,9 @@ int main(void) {
     int rtsp_sfd;
 
     signal(SIGPIPE, SIG_IGN);
-    signal(SIGCHLD, SIG_IGN);
-    srand((unsigned)time(NULL));
     setvbuf(stdout, NULL, _IOLBF, 0);
     setvbuf(stderr, NULL, _IOLBF, 0);
-    unlink(STREAM_COUNT_PATH);
-    unlink(DUMP_PATH);
+    stop_dump();
 
     raw_sfd = make_server(RAW_PORT);
     rtsp_sfd = make_server(RTSP_PORT);
@@ -1056,14 +1039,18 @@ int main(void) {
            RTSP_PORT, DUMP_PATH);
     for (;;) {
         fd_set rfds;
+        struct timeval tv;
         int max_fd = raw_sfd > rtsp_sfd ? raw_sfd : rtsp_sfd;
         int ret;
 
         FD_ZERO(&rfds);
         FD_SET(raw_sfd, &rfds);
         FD_SET(rtsp_sfd, &rfds);
+        tv.tv_sec = 1;
+        tv.tv_usec = 0;
 
-        ret = select(max_fd + 1, &rfds, NULL, NULL, NULL);
+        ret = select(max_fd + 1, &rfds, NULL, NULL, &tv);
+        reap_clients();
         if (ret < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1072,11 +1059,11 @@ int main(void) {
             sleep(1);
             continue;
         }
-        if (FD_ISSET(rtsp_sfd, &rfds)) {
-            accept_rtsp(rtsp_sfd);
+        if (ret > 0 && FD_ISSET(rtsp_sfd, &rfds)) {
+            accept_client(rtsp_sfd, raw_sfd, 0);
         }
-        if (FD_ISSET(raw_sfd, &rfds)) {
-            accept_raw(raw_sfd);
+        if (ret > 0 && FD_ISSET(raw_sfd, &rfds)) {
+            accept_client(raw_sfd, rtsp_sfd, 1);
         }
     }
 }

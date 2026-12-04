@@ -10,6 +10,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -18,6 +19,11 @@
 #define MAX_HEADER 8192
 #define MAX_BODY 16384
 #define MAX_CGI_OUTPUT 131072
+#define CLIENT_IO_TIMEOUT_SECONDS 10
+/* Upper bound for one request, including the CGI or snapshot it runs. */
+#define REQUEST_TIMEOUT_SECONDS 30
+#define CGI_TIMEOUT_SECONDS 20
+#define MAX_CLIENTS 8
 
 #ifndef CAMERA_SD_ROOT
 #define CAMERA_SD_ROOT "/tmp/mnt/sdcard"
@@ -27,7 +33,7 @@
 #define ONVIF_CONF ONVIF_ROOT "/onvif_simple_server.conf"
 #define IMPDBG "/usr/bin/impdbg"
 /* impdbg --save_pic faults on longer SD-card paths; keep this tmpfs path short. */
-#define SNAPSHOT_FILE "/tmp/onvif.raw"
+#define SNAPSHOT_FORMAT "/tmp/onvif.%ld.raw"
 
 static int write_all(int fd, const void *buf, size_t len) {
     const char *p = (const char *)buf;
@@ -179,18 +185,18 @@ static int extract_service(const char *path, char *service, size_t service_len) 
     return valid_service(service) ? 0 : -1;
 }
 
-static int refresh_snapshot(void) {
+static int refresh_snapshot(const char *snapshot_file) {
     pid_t pid;
     int status;
     int attempt;
 
-    unlink(SNAPSHOT_FILE);
+    unlink(snapshot_file);
     pid = fork();
     if (pid < 0) {
         return -1;
     }
     if (pid == 0) {
-        execl(IMPDBG, "impdbg", "--save_pic", SNAPSHOT_FILE, (char *)NULL);
+        execl(IMPDBG, "impdbg", "--save_pic", snapshot_file, (char *)NULL);
         _exit(127);
     }
 
@@ -214,14 +220,19 @@ static void send_snapshot(int client_fd) {
     int fd;
     struct stat st;
     char buf[4096];
+    char snapshot_file[64];
     ssize_t n;
 
-    if (refresh_snapshot() != 0) {
+    /* Concurrent requests run in separate processes; give each its own file. */
+    snprintf(snapshot_file, sizeof(snapshot_file), SNAPSHOT_FORMAT, (long)getpid());
+    if (refresh_snapshot(snapshot_file) != 0) {
+        unlink(snapshot_file);
         send_response(client_fd, "502 Bad Gateway", "text/plain", "snapshot capture failed\n");
         return;
     }
 
-    fd = open(SNAPSHOT_FILE, O_RDONLY);
+    fd = open(snapshot_file, O_RDONLY);
+    unlink(snapshot_file);
     if (fd < 0 || fstat(fd, &st) < 0 || st.st_size <= 0) {
         if (fd >= 0) {
             close(fd);
@@ -318,7 +329,7 @@ static void send_cgi_response(int client_fd, char *cgi, size_t cgi_len) {
     }
 
     headers = (char *)malloc(header_len + 1);
-    filtered = (char *)malloc(header_len + 64);
+    filtered = (char *)malloc(header_len * 2 + 2);
     if (headers == NULL || filtered == NULL) {
         free(headers);
         free(filtered);
@@ -413,6 +424,9 @@ static void run_cgi(int client_fd, const char *path, const char *service, const 
         if (chdir(ONVIF_ROOT) < 0) {
             _exit(111);
         }
+        /* The pending alarm survives exec and stops a hung CGI. */
+        signal(SIGALRM, SIG_DFL);
+        alarm(CGI_TIMEOUT_SECONDS);
         execl(ONVIF_CGI, "onvif_simple_server", "-c", ONVIF_CONF, service, (char *)NULL);
         _exit(127);
     }
@@ -431,6 +445,7 @@ static void run_cgi(int client_fd, const char *path, const char *service, const 
     }
     free(cgi);
     close(out_pipe[0]);
+    kill(pid, SIGKILL);
     waitpid(pid, NULL, 0);
 }
 
@@ -527,7 +542,17 @@ static void handle_client(int client_fd, const struct sockaddr_in *peer) {
     free(body);
 }
 
+static void set_client_timeouts(int fd) {
+    struct timeval tv;
+
+    tv.tv_sec = CLIENT_IO_TIMEOUT_SECONDS;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
 int main(int argc, char **argv) {
+    int active_clients = 0;
     int listen_fd;
     int opt = 1;
     struct sockaddr_in addr;
@@ -537,7 +562,6 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    signal(SIGCHLD, SIG_IGN);
     listen_fd = socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
@@ -576,13 +600,27 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        while (waitpid(-1, NULL, WNOHANG) > 0) {
+            active_clients--;
+        }
+        if (active_clients >= MAX_CLIENTS) {
+            send_response(client_fd, "503 Service Unavailable", "text/plain", "server busy\n");
+            close(client_fd);
+            continue;
+        }
+
         pid = fork();
         if (pid == 0) {
             close(listen_fd);
-            signal(SIGCHLD, SIG_DFL);
+            set_client_timeouts(client_fd);
+            /* A request that is still running after this is killed by SIGALRM. */
+            alarm(REQUEST_TIMEOUT_SECONDS);
             handle_client(client_fd, &peer);
             close(client_fd);
             _exit(0);
+        }
+        if (pid > 0) {
+            active_clients++;
         }
         close(client_fd);
     }
