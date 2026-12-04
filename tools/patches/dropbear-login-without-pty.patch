@@ -1,0 +1,38 @@
+diff --git a/src/svr-chansession.c b/src/svr-chansession.c
+--- a/src/svr-chansession.c
++++ b/src/svr-chansession.c
+@@ -603,2 +603,6 @@
+ 
++	if (chansess->master != -1) {
++		dropbear_exit("Multiple pty requests");
++	}
++	m_free(chansess->term);
+ 	chansess->term = buf_getstring(ses.payload, &termlen);
+@@ -607,2 +611,3 @@
+ 		TRACE(("leave sessionpty: term len too long"))
++		m_free(chansess->term);
+ 		return DROPBEAR_FAILURE;
+@@ -611,5 +616,2 @@
+ 	/* allocate the pty */
+-	if (chansess->master != -1) {
+-		dropbear_exit("Multiple pty requests");
+-	}
+ 	if (pty_allocate(&chansess->master, &chansess->slave, namebuf, 64) == 0) {
+@@ -743,4 +745,4 @@
+ 
+-	if (chansess->term == NULL) {
+-		/* no pty */
++	if (chansess->tty == NULL) {
++		/* no pty, including a failed allocation */
+ 		ret = noptycommand(channel, chansess);
+@@ -1064,3 +1066,9 @@
+ 	usershell = m_strdup(get_user_shell());
+-	run_shell_command(chansess->cmd, ses.maxfd, usershell);
++	if (chansess->cmd == NULL && chansess->term != NULL && chansess->tty == NULL) {
++		/* The camera shell needs -i to prompt when connected to pipes. */
++		char *args[] = { "sh", "-i", NULL };
++		run_command(usershell, args, ses.maxfd);
++	} else {
++		run_shell_command(chansess->cmd, ses.maxfd, usershell);
++	}
+ 

@@ -15,12 +15,12 @@
 
 #define WLC_SET_VAR 0x107
 #define FILTER_IFACE "wlan0"
-#define TELNET_FILTER_ID 0x67
 #define STREAM_FILTER_ID 0x68
 #define RTSP_FILTER_ID 0x69
 #define ONVIF_FILTER_ID 0x6a
 #define WSD_FILTER_ID 0x6b
-#define TELNET_PORT 2323
+#define SSH_FILTER_ID 0x6c
+#define SSH_PORT 22
 #define STREAM_RELAY_PORT 8555
 #define RTSP_PORT 8554
 #define ONVIF_HTTP_PORT 8899
@@ -167,18 +167,13 @@ static int enable_filter(uint32_t filter_id) {
     return set_iovar("pkt_filter_enable", args, sizeof(args));
 }
 
-int main(int argc, char **argv) {
+int main(void) {
     int ret = 0;
 
-    if (argc != 1) {
-        fprintf(stderr, "usage: %s\n", argv[0]);
-        return 2;
-    }
-
-    if (add_tcp_filter(TELNET_FILTER_ID, TELNET_PORT) < 0) {
+    if (add_tcp_filter(SSH_FILTER_ID, SSH_PORT) < 0) {
         ret = 1;
     }
-    if (enable_filter(TELNET_FILTER_ID) < 0) {
+    if (enable_filter(SSH_FILTER_ID) < 0) {
         ret = 1;
     }
 

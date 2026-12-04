@@ -7,7 +7,7 @@ index c9a33a7..dd4b57d 100644
  #include <limits.h>
  #include <errno.h>
 -
-+#ifndef T23_NO_ONVIF_JSON
++#ifndef LSC_ONVIF_NO_JSON
  #include <json-c/json.h>
 +#endif
  #include "conf.h"
@@ -18,7 +18,7 @@ index c9a33a7..dd4b57d 100644
      return 0;
  }
 -
-+#ifndef T23_NO_ONVIF_JSON
++#ifndef LSC_ONVIF_NO_JSON
  // Remember to free the string
  void get_string_from_json(char** var, json_object* j, char* name)
  {
@@ -40,7 +40,7 @@ index df2945b..e7de449 100644
  #define DEFAULT_CONF_FILE "/etc/onvif_simple_server.conf"
  #define DEFAULT_JSON_CONF_FILE "/etc/onvif_simple_server.json"
 -#define DEFAULT_LOG_FILE "/var/log/onvif_simple_server.log"
-+#define DEFAULT_LOG_FILE "/tmp/mnt/sdcard/logs/onvif_simple_server.log"
++#define DEFAULT_LOG_FILE CAMERA_SD_ROOT "/logs/onvif_simple_server.log"
  #define DEBUG_FILE "/tmp/onvif_simple_server.debug"
 diff --git a/onvif_notify_server.c b/onvif_notify_server.c
 index b829f2f..d637310 100644
@@ -50,7 +50,7 @@ index b829f2f..d637310 100644
  #define DEFAULT_CONF_FILE "/etc/onvif_simple_server.conf"
  #define DEFAULT_JSON_CONF_FILE "/etc/onvif_simple_server.json"
 -#define DEFAULT_LOG_FILE "/var/log/onvif_notify_server.log"
-+#define DEFAULT_LOG_FILE "/tmp/mnt/sdcard/logs/onvif_notify_server.log"
++#define DEFAULT_LOG_FILE CAMERA_SD_ROOT "/logs/onvif_notify_server.log"
  #define DEFAULT_PID_FILE "/var/run/onvif_notify_server.pid"
  #define DEFAULT_TEMPLATE_DIR "/etc/onvif_notify_server"
  #define INOTIFY_DIR "/tmp/onvif_notify_server"
@@ -71,10 +71,9 @@ index dbef6e0..0082961 100644
  #include "onvif_simple_server.h"
  #include "log.h"
 diff --git a/wsd_simple_server.c b/wsd_simple_server.c
-index 349045c..8fa43f5 100644
 --- a/wsd_simple_server.c
 +++ b/wsd_simple_server.c
 @@ -41,2 +41,2 @@
 -#define DEFAULT_LOG_FILE "/var/log/wsd_simple_server.log"
-+#define DEFAULT_LOG_FILE "/tmp/mnt/sdcard/logs/wsd_simple_server.log"
++#define DEFAULT_LOG_FILE CAMERA_SD_ROOT "/logs/wsd_simple_server.log"
  #define DEFAULT_TEMPLATE_DIR "/etc/wsd_simple_server"

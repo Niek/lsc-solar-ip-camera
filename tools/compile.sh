@@ -2,135 +2,116 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-IMAGE="${DOCKER_IMAGE:-lsc-tuya-mipsel-builder:bookworm}"
-DOCKERFILE="$ROOT/tools/docker/mipsel-builder.Dockerfile"
-SMOLRTSP_DIR="$ROOT/build/third_party/smolrtsp"
-SMOLRTSP_REF="${SMOLRTSP_REF:-40de2491e0b3370e276f864d7b65a057a433296a}"
-ONVIF_DIR="$ROOT/build/third_party/onvif_simple_server"
-ONVIF_REF="${ONVIF_REF:-45dbabf40bcd16e9063dff0a52a31f494a439ec1}"
-ONVIF_PATCH="$ROOT/tools/patches/onvif_simple_server-no-json-zlib.patch"
+case "${1:-1k}" in
+  1k) MODEL=1k ARCH=mipsel IMAGE="${DOCKER_IMAGE:-lsc-tuya-mipsel-builder:bookworm}" ;;
+  2k|--ak3918) MODEL=2k ARCH=armel IMAGE="${DOCKER_IMAGE:-lsc-tuya-armel-builder:bookworm}" ;;
+  *) printf 'Usage: %s [1k|2k]\n' "$0" >&2; exit 2 ;;
+esac
 
-build_args=(build -t "$IMAGE" -f "$DOCKERFILE" "$ROOT")
-run_args=(run --rm -v "$ROOT:/work" -w /work)
+cd "$ROOT"
+if ! docker image inspect "$IMAGE" >/dev/null 2>&1; then
+  printf 'Missing local toolchain image %s. Build it explicitly using tools/docker/%s-builder.Dockerfile.\n' \
+    "$IMAGE" "$ARCH" >&2
+  exit 1
+fi
+
+mkdir -p "build/$ARCH/bin"
+sources=$(mktemp -d "build/$ARCH/sources.XXXXXX")
+trap 'rm -rf "$sources"' EXIT
+onvif_source="$sources/onvif_simple_server"
+dropbear_source="$sources/dropbear"
+for name in onvif_simple_server dropbear; do
+  mkdir "$sources/$name"
+  tar -xzf "vendor/sources/$name.tar.gz" -C "$sources/$name"
+done
+if [[ "$MODEL" == 1k ]]; then
+  mkdir "$sources/smolrtsp"
+  tar -xzf vendor/sources/smolrtsp.tar.gz -C "$sources/smolrtsp"
+  for name in slice99 metalang99 datatype99 interface99; do
+    mkdir "$sources/$name"
+    tar -xzf "vendor/sources/$name.tar.gz" --strip-components=1 -C "$sources/$name"
+  done
+fi
+(cd "$onvif_source" && GIT_CEILING_DIRECTORIES="$ROOT/build/$ARCH" \
+  git apply "$ROOT/tools/patches/onvif_simple_server-no-json-zlib.patch")
+(cd "$dropbear_source" && GIT_CEILING_DIRECTORIES="$ROOT/build/$ARCH" \
+  git apply "$ROOT/tools/patches/dropbear-login-without-pty.patch" \
+            "$ROOT/tools/patches/dropbear-camera-account.patch")
+
+platform=()
 if [[ -n "${DOCKER_PLATFORM:-}" ]]; then
-  build_args=(build --platform "$DOCKER_PLATFORM" -t "$IMAGE" -f "$DOCKERFILE" "$ROOT")
-  run_args+=(--platform "$DOCKER_PLATFORM")
+  platform=(--platform "$DOCKER_PLATFORM")
 fi
+docker run -i --rm --pull=never --network none "${platform[@]}" -v "$ROOT:/work" -w /work \
+  -e MODEL="$MODEL" -e ARCH="$ARCH" -e SOURCE_ROOT="$sources" "$IMAGE" sh -eu <<'BUILD'
+bindir="$PWD/build/$ARCH/bin"
+if [ "$MODEL" = 1k ]; then
+  cc=mipsel-linux-gnu-gcc
+  abi='-mips32r2 -mabi=32'
+  sd=/tmp/mnt/sdcard
+  for helper in aic_filter patch_stone_main; do
+    "$cc" $abi -static -Os -s -Wall -Wextra -Werror -o "$bindir/$helper" "tools/src/$helper.c"
+  done
 
-if [[ ! -d "$SMOLRTSP_DIR/.git" ]]; then
-  rm -rf "$SMOLRTSP_DIR"
-  git clone --depth 1 https://github.com/OpenIPC/smolrtsp.git "$SMOLRTSP_DIR"
-fi
-git -C "$SMOLRTSP_DIR" fetch --depth 1 origin "$SMOLRTSP_REF" >/dev/null 2>&1 || true
-git -C "$SMOLRTSP_DIR" checkout --detach "$SMOLRTSP_REF" >/dev/null
-
-if [[ ! -d "$ONVIF_DIR/.git" ]]; then
-  rm -rf "$ONVIF_DIR"
-  git clone --depth 1 https://github.com/roleoroleo/onvif_simple_server.git "$ONVIF_DIR"
-fi
-git -C "$ONVIF_DIR" fetch --depth 1 origin "$ONVIF_REF" >/dev/null 2>&1 || true
-git -C "$ONVIF_DIR" checkout --detach "$ONVIF_REF" >/dev/null
-git -C "$ONVIF_DIR" reset --hard >/dev/null
-git -C "$ONVIF_DIR" clean -fdx >/dev/null
-git -C "$ONVIF_DIR" apply "$ONVIF_PATCH"
-
-docker "${build_args[@]}"
-
-docker "${run_args[@]}" "$IMAGE" sh -eu -c '
-  mkdir -p build/mipsel/bin
-  cmake -S build/third_party/smolrtsp -B build/mipsel/smolrtsp \
-    -DCMAKE_C_COMPILER=mipsel-linux-gnu-gcc \
-    -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-    -DCMAKE_BUILD_TYPE=MinSizeRel \
-    -DSMOLRTSP_WITH_H264=ON \
-    -DSMOLRTSP_WITH_H265=OFF \
-    -DSMOLRTSP_WITH_H266=OFF \
-    -DSMOLRTSP_WITH_AV1=OFF \
+  cmake -S "$SOURCE_ROOT/smolrtsp" -B "$SOURCE_ROOT/smolrtsp-build" \
+    -DCMAKE_C_COMPILER="$cc" -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+    -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
+    -DFETCHCONTENT_SOURCE_DIR_SLICE99="$PWD/$SOURCE_ROOT/slice99" \
+    -DFETCHCONTENT_SOURCE_DIR_METALANG99="$PWD/$SOURCE_ROOT/metalang99" \
+    -DFETCHCONTENT_SOURCE_DIR_DATATYPE99="$PWD/$SOURCE_ROOT/datatype99" \
+    -DFETCHCONTENT_SOURCE_DIR_INTERFACE99="$PWD/$SOURCE_ROOT/interface99" \
+    -DCMAKE_BUILD_TYPE=MinSizeRel -DSMOLRTSP_WITH_H264=ON \
+    -DSMOLRTSP_WITH_H265=OFF -DSMOLRTSP_WITH_H266=OFF \
     -DSMOLRTSP_WITH_JPEG=OFF \
-    -DSMOLRTSP_WITH_JPEGXS=OFF
-  cmake --build build/mipsel/smolrtsp --target smolrtsp -j"$(nproc)"
+    -DSMOLRTSP_WITH_JPEGXS=OFF -DSMOLRTSP_WITH_AV1=OFF
+  cmake --build "$SOURCE_ROOT/smolrtsp-build" --target smolrtsp -j"$(nproc)"
+  "$cc" $abi -static -Os -s -Wall -Wextra -Werror -DSMOLRTSP_WITH_H264 \
+    -I"$SOURCE_ROOT/smolrtsp/include" \
+    -I"$SOURCE_ROOT/slice99" \
+    -I"$SOURCE_ROOT/metalang99/include" \
+    -I"$SOURCE_ROOT/datatype99" \
+    -I"$SOURCE_ROOT/interface99" \
+    -o "$bindir/stone_dump_relay" tools/src/stone_dump_relay.c \
+    "$SOURCE_ROOT/smolrtsp-build/libsmolrtsp.a"
+else
+  cc=arm-linux-gnueabi-gcc
+  abi='-march=armv5te -mfloat-abi=soft'
+  sd=/tmp/sdcard
+  "$cc" $abi -static -Os -s -Wall -Wextra -Werror \
+    -o "$bindir/ak3918_keep_awake" tools/src/ak3918_keep_awake.c
+fi
 
-  smolrtsp_includes="
-    -Ibuild/third_party/smolrtsp/include
-    -Ibuild/mipsel/smolrtsp/_deps/slice99-src
-    -Ibuild/mipsel/smolrtsp/_deps/metalang99-src/include
-    -Ibuild/mipsel/smolrtsp/_deps/datatype99-src
-    -Ibuild/mipsel/smolrtsp/_deps/interface99-src
-  "
-
-  mipsel-linux-gnu-gcc \
-    -mips32r2 -mabi=32 -static -Os -s \
-    -Wall -Wextra -Werror \
-    -o build/mipsel/bin/aic_filter \
-    tools/src/aic_filter.c
-
-  mipsel-linux-gnu-gcc \
-    -mips32r2 -mabi=32 -static -Os -s \
-    -Wall -Wextra -Werror \
-    -DSMOLRTSP_WITH_H264 \
-    $smolrtsp_includes \
-    -o build/mipsel/bin/stone_dump_relay \
-    tools/src/stone_dump_relay.c \
-    build/mipsel/smolrtsp/libsmolrtsp.a
-
-  mipsel-linux-gnu-gcc \
-    -mips32r2 -mabi=32 -static -Os -s \
-    -Wall -Wextra -Werror \
-    -o build/mipsel/bin/onvif_cgi_httpd \
-    tools/src/onvif_cgi_httpd.c
-
-  mipsel-linux-gnu-gcc \
-    -mips32r2 -mabi=32 -static -Os -s \
-    -Wall -Wextra -Werror \
-    -o build/mipsel/bin/patch_stone_main \
-    tools/src/patch_stone_main.c
-
-  onvif_src=build/third_party/onvif_simple_server
-  onvif_build=build/mipsel/onvif_simple_server
-  rm -rf "$onvif_build"
-  mkdir -p "$onvif_build"
-  (
-    cd "$onvif_build"
-    cc=mipsel-linux-gnu-gcc
-    cflags="-mips32r2 -mabi=32 -Os -fPIC -ffunction-sections -fdata-sections -DHAVE_MBEDTLS -DT23_NO_ONVIF_JSON -I../../third_party/onvif_simple_server -I../../third_party/onvif_simple_server/ezxml"
-    onvif_sources="onvif_simple_server.c device_service.c media_service.c media2_service.c ptz_service.c events_service.c deviceio_service.c fault.c conf.c utils.c log.c ezxml_wrapper.c ezxml/ezxml.c"
-    for src in $onvif_sources; do
-      obj="$(basename "${src%.c}").o"
-      "$cc" $cflags -c "../../third_party/onvif_simple_server/$src" -o "$obj"
-    done
-    "$cc" -static -Os -s -Wl,--gc-sections \
-      -o ../bin/onvif_simple_server \
-      onvif_simple_server.o device_service.o media_service.o media2_service.o \
-      ptz_service.o events_service.o deviceio_service.o fault.o conf.o utils.o \
-      log.o ezxml_wrapper.o ezxml.o -lmbedcrypto -lpthread -lrt
-
-    rm -f *.o
-    notify_sources="onvif_notify_server.c conf.c utils.c log.c ezxml_wrapper.c ezxml/ezxml.c"
-    for src in $notify_sources; do
-      obj="$(basename "${src%.c}").o"
-      "$cc" $cflags -c "../../third_party/onvif_simple_server/$src" -o "$obj"
-    done
-    "$cc" -static -Os -s -Wl,--gc-sections \
-      -o ../bin/onvif_notify_server \
-      onvif_notify_server.o conf.o utils.o log.o ezxml_wrapper.o ezxml.o \
-      -lmbedcrypto -lpthread -lrt
-
-    rm -f *.o
-    wsd_sources="wsd_simple_server.c utils.c log.c ezxml_wrapper.c ezxml/ezxml.c"
-    for src in $wsd_sources; do
-      obj="$(basename "${src%.c}").o"
-      "$cc" $cflags -c "../../third_party/onvif_simple_server/$src" -o "$obj"
-    done
-    "$cc" -static -Os -s -Wl,--gc-sections \
-      -o ../bin/wsd_simple_server \
-      wsd_simple_server.o utils.o log.o ezxml_wrapper.o ezxml.o -lmbedcrypto -lpthread -lrt
-  )
-
-  file build/mipsel/bin/aic_filter
-  file build/mipsel/bin/stone_dump_relay
-  file build/mipsel/bin/onvif_cgi_httpd
-  file build/mipsel/bin/patch_stone_main
-  file build/mipsel/bin/onvif_simple_server
-  file build/mipsel/bin/onvif_notify_server
-  file build/mipsel/bin/wsd_simple_server
-'
+"$cc" $abi -static -Os -s -Wall -Wextra -Werror "-DCAMERA_SD_ROOT=\"$sd\"" \
+  -o "$bindir/onvif_cgi_httpd" tools/src/onvif_cgi_httpd.c
+(
+  cd "$SOURCE_ROOT/dropbear"
+  cat > localoptions.h <<'OPTIONS'
+#define DROPBEAR_SVR_LOCALTCPFWD 0
+#define DROPBEAR_SVR_REMOTETCPFWD 0
+#define DROPBEAR_SVR_LOCALSTREAMFWD 0
+#define DROPBEAR_SVR_REMOTESTREAMFWD 0
+#define DROPBEAR_SVR_AGENTFWD 0
+#define DROPBEAR_SFTPSERVER 0
+#define DEFAULT_ROOT_PATH "/tmp/lsc-camera-ssh:/usr/sbin:/usr/bin:/sbin:/bin"
+OPTIONS
+  CC="$cc" CFLAGS="$abi -Os" LDFLAGS="-s" ./configure --host="${cc%-gcc}" \
+    --enable-static --disable-zlib --disable-shadow --disable-lastlog \
+    --disable-utmp --disable-utmpx --disable-wtmp --disable-wtmpx --disable-loginfunc
+  make -j"$(nproc)" PROGRAMS="dropbear dropbearkey scp" MULTI=1
+  cp dropbearmulti "$bindir/"
+)
+cd "$SOURCE_ROOT/onvif_simple_server"
+shared='-Os -ffunction-sections -fdata-sections -DHAVE_MBEDTLS -DLSC_ONVIF_NO_JSON -I. -Iezxml'
+link='-static -s -Wl,--gc-sections'
+xml='ezxml_wrapper.c ezxml/ezxml.c'
+"$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/onvif_simple_server" \
+  onvif_simple_server.c device_service.c media_service.c media2_service.c ptz_service.c \
+  events_service.c deviceio_service.c fault.c conf.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
+"$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/wsd_simple_server" \
+  wsd_simple_server.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
+if [ "$MODEL" = 1k ]; then
+  "$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/onvif_notify_server" \
+    onvif_notify_server.c conf.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
+fi
+file "$bindir"/*
+BUILD

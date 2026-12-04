@@ -72,6 +72,7 @@ patcher = sys.argv[4]
 low_copy = Path(sys.argv[5])
 high_copy = Path(sys.argv[6])
 builder_path = root / "tools" / "build_tuya_dat_overflow.py"
+sys.path.insert(0, str(builder_path.parent))
 spec = importlib.util.spec_from_file_location("lsc_payload_builder", builder_path)
 builder = importlib.util.module_from_spec(spec)
 assert spec.loader is not None

@@ -1,0 +1,39 @@
+diff --git a/src/common-session.c b/src/common-session.c
+--- a/src/common-session.c
++++ b/src/common-session.c
+@@ -655,2 +655,15 @@
+ }
++/* The SD launcher provisions a private passwd file for this daemon. */
++struct passwd *lsc_camera_account(const char *username) {
++	FILE *file = fopen("/tmp/lsc-camera-ssh/passwd", "r");
++	struct passwd *account;
++
++	if (file == NULL) {
++		return NULL;
++	}
++	account = fgetpwent(file);
++	fclose(file);
++	return account != NULL && strcmp(account->pw_name, username) == 0 ? account : NULL;
++}
++
+ void fill_passwd(const char* username) {
+@@ -666,3 +679,3 @@
+ 
+-	pw = getpwnam(username);
++	pw = lsc_camera_account(username);
+ 	if (!pw) {
+diff --git a/src/session.h b/src/session.h
+--- a/src/session.h
++++ b/src/session.h
+@@ -56,2 +56,3 @@
+ const char* get_user_shell(void);
++struct passwd *lsc_camera_account(const char *username);
+ void fill_passwd(const char* username);
+diff --git a/src/svr-chansession.c b/src/svr-chansession.c
+--- a/src/svr-chansession.c
++++ b/src/svr-chansession.c
+@@ -624,3 +624,3 @@
+ 
+-	pw = getpwnam(ses.authstate.pw_name);
++	pw = lsc_camera_account(ses.authstate.pw_name);
+ 	if (!pw)

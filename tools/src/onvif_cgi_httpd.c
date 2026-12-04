@@ -19,9 +19,12 @@
 #define MAX_BODY 16384
 #define MAX_CGI_OUTPUT 131072
 
-#define ONVIF_ROOT "/tmp/mnt/sdcard/custom/onvif"
-#define ONVIF_CGI "/tmp/mnt/sdcard/custom/bin/onvif_simple_server"
-#define ONVIF_CONF "/tmp/mnt/sdcard/custom/onvif/onvif_simple_server.conf"
+#ifndef CAMERA_SD_ROOT
+#define CAMERA_SD_ROOT "/tmp/mnt/sdcard"
+#endif
+#define ONVIF_ROOT CAMERA_SD_ROOT "/custom/onvif"
+#define ONVIF_CGI CAMERA_SD_ROOT "/custom/bin/onvif_simple_server"
+#define ONVIF_CONF ONVIF_ROOT "/onvif_simple_server.conf"
 #define IMPDBG "/usr/bin/impdbg"
 /* impdbg --save_pic faults on longer SD-card paths; keep this tmpfs path short. */
 #define SNAPSHOT_FILE "/tmp/onvif.raw"
@@ -264,10 +267,10 @@ static void set_cgi_env(const char *method, const char *path, const char *servic
     setenv("CONTENT_TYPE", "application/soap+xml", 1);
     setenv("CONTENT_LENGTH", length, 1);
     setenv("GATEWAY_INTERFACE", "CGI/1.1", 1);
-    setenv("SERVER_NAME", "t23-camera", 1);
+    setenv("SERVER_NAME", "lsc-camera", 1);
     setenv("SERVER_PORT", "8899", 1);
     setenv("SERVER_PROTOCOL", "HTTP/1.1", 1);
-    setenv("SERVER_SOFTWARE", "t23-onvif-cgi-httpd", 1);
+    setenv("SERVER_SOFTWARE", "lsc-onvif-cgi-httpd", 1);
     setenv("REMOTE_ADDR", remote_addr, 1);
     setenv("REMOTE_PORT", remote_port, 1);
     setenv("QUERY_STRING", query == NULL ? "" : query + 1, 1);

@@ -5,6 +5,9 @@ import stat
 import struct
 from pathlib import Path
 
+from sd_onvif import BUILD, START_ONVIF, copy_onvif
+from sd_ssh import install_ssh
+
 
 COMMAND_OFFSET_FROM_FIELD = 0x68
 SAVED_RA_OFFSET_FROM_FIELD = 0x44
@@ -166,14 +169,6 @@ STONE_PATCH_MODE="$STONE_MAIN.mode"
 STOCK_STONE_MAIN=/stone/main
 EARLY_STOCK_STONE_MAIN=/stone/.lsc-stock-main
 STONE_RUN="$STONE_MAIN"
-TELNET_PORT=2323
-ONVIF_PORT=8899
-TUYA_HUM_ON_OFF=0
-TUYA_PIR_ON_OFF=1
-TUYA_PIR_SENS=1
-TUYA_RECORD_TIME=2
-TUYA_FLIP_ONOFF=0
-TUYA_WATERMARK_ONOFF=0
 AIC_FILTER_SECONDS=90
 LOW_POWER_MOTION_HOLD_SECONDS=30
 LOW_POWER_MOTION_REPULSE_SECONDS=10
@@ -183,7 +178,7 @@ LOG_PRUNE_INTERVAL_SECONDS=60
 echo t23-entrypoint-start > /dev/console
 log "start"
 log "stone low power=$STONE_LOW_POWER"
-for run_log in stone-main.log telnetd.log aic_filter.log stream_relay.log onvif_httpd.log wsd_simple_server.log onvif_simple_server.log onvif_notify_server.log video_motion.log pir_motion.log; do
+for run_log in stone-main.log ssh.log aic_filter.log stream_relay.log onvif_httpd.log wsd_simple_server.log onvif_simple_server.log onvif_notify_server.log video_motion.log pir_motion.log; do
     : > "$LOGDIR/$run_log" 2>/dev/null || true
 done
 log "reset per-run logs"
@@ -217,15 +212,6 @@ prune_runtime_logs
 touch /config/fmode 2>> "$LOG" || true
 sync
 log "asserted /config/fmode"
-
-start_telnetd() {
-    mkdir -p /dev/pts 2>> "$LOGDIR/telnetd.log" || true
-    mount | grep 'on /dev/pts ' >/dev/null 2>&1 || mount -t devpts devpts /dev/pts 2>> "$LOGDIR/telnetd.log" || true
-    log "starting telnetd port=$TELNET_PORT"
-    echo "telnetd-start-$TELNET_PORT" > /dev/console
-    /sbin/telnetd -p "$TELNET_PORT" -l /bin/sh >> "$LOGDIR/telnetd.log" 2>&1 &
-    log "started telnetd pid=$!"
-}
 
 start_aic_forward() {
     (
@@ -268,86 +254,7 @@ start_stream_relay() {
     log "started stream relay pid=$!"
 }
 
-start_onvif() {
-    httpd="$SD/custom/bin/onvif_cgi_httpd"
-    wsd="$SD/custom/bin/wsd_simple_server"
-    notify="$SD/custom/bin/onvif_notify_server"
-    onvif_root="$SD/custom/onvif"
-    notify_dir="/tmp/onvif_notify_server"
-
-    if [ ! -x "$httpd" ]; then
-        log "missing ONVIF HTTP helper: $httpd"
-        return
-    fi
-    if [ ! -x "$SD/custom/bin/onvif_simple_server" ]; then
-        log "missing ONVIF CGI helper: $SD/custom/bin/onvif_simple_server"
-        return
-    fi
-    if [ ! -f "$onvif_root/onvif_simple_server.conf" ]; then
-        log "missing ONVIF config: $onvif_root/onvif_simple_server.conf"
-        return
-    fi
-
-    mkdir -p "$notify_dir" 2>> "$LOGDIR/onvif_notify_server.log" || true
-    rm -f "$notify_dir/motion_alarm" 2>> "$LOGDIR/onvif_notify_server.log" || true
-    if [ -x "$notify" ] && [ -d "$onvif_root/notify_files" ]; then
-        log "starting ONVIF notify server"
-        "$notify" -c "$onvif_root/onvif_simple_server.conf" \
-            -t "$onvif_root/notify_files" -p /tmp/onvif_notify_server.pid -f \
-            >> "$LOGDIR/onvif_notify_server.log" 2>&1 &
-        log "started ONVIF notify server pid=$!"
-    else
-        log "missing ONVIF notify helper or templates"
-    fi
-
-    log "starting ONVIF HTTP port=$ONVIF_PORT"
-    echo onvif-http-start > /dev/console
-    "$httpd" >> "$LOGDIR/onvif_httpd.log" 2>&1 &
-    log "started ONVIF HTTP pid=$!"
-
-    if [ -x "$wsd" ] && [ -d "$onvif_root/wsd_files" ]; then
-        (
-            i=0
-            while [ "$i" -lt 45 ]; do
-                if ps | grep wsd_simple_server | grep -v grep >/dev/null 2>&1; then
-                    log "ONVIF WS-Discovery already running"
-                    exit 0
-                fi
-
-                log "starting ONVIF WS-Discovery attempt=$i"
-                "$wsd" -i wlan0 -x "http://%s:$ONVIF_PORT/onvif/device_service" \
-                    -m "LSC%20Outdoor%20Camera" -n "LSC" \
-                    -p /tmp/wsd_simple_server.pid -t "$onvif_root/wsd_files" -f \
-                    >> "$LOGDIR/wsd_simple_server.log" 2>&1 &
-                pid=$!
-                sleep 3
-                if kill -0 "$pid" 2>/dev/null; then
-                    log "started ONVIF WS-Discovery pid=$pid attempt=$i"
-                    exit 0
-                fi
-
-                log "ONVIF WS-Discovery exited attempt=$i"
-                i=$((i + 1))
-                sleep 2
-            done
-            log "ONVIF WS-Discovery failed after retries"
-        ) &
-        log "started ONVIF WS-Discovery retry pid=$!"
-    else
-        log "missing ONVIF WS-Discovery helper or templates"
-    fi
-}
-
-set_tuya_config() {
-    key="$1"
-    value="$2"
-    path="/config/tuya/$key"
-    current="$(cat "$path" 2>/dev/null || true)"
-    if [ "$current" = "$value" ]; then
-        return
-    fi
-    printf "%s\\n" "$value" > "$path" 2>> "$LOG" && log "set $key=$value"
-}
+""" + START_ONVIF + """
 
 patch_stone() {
     if [ "$STONE_LOW_POWER" = "1" ]; then
@@ -413,17 +320,6 @@ prepare_stone_main() {
     log "using current stock Tuya executable unmodified"
     log "local shell and RTSP relay still launch; stream and ONVIF snapshot availability may vary"
     return 0
-}
-
-configure_tuya_motion() {
-    mkdir -p /config/tuya 2>> "$LOG" || true
-    set_tuya_config tuya_hum_on_off "$TUYA_HUM_ON_OFF"
-    set_tuya_config tuya_pir_on_off "$TUYA_PIR_ON_OFF"
-    set_tuya_config tuya_pir_sens "$TUYA_PIR_SENS"
-    set_tuya_config tuya_record_time "$TUYA_RECORD_TIME"
-    set_tuya_config tuya_flip_onoff "$TUYA_FLIP_ONOFF"
-    set_tuya_config tuya_watermark_onoff "$TUYA_WATERMARK_ONOFF"
-    sync
 }
 
 start_pir_motion_watcher() {
@@ -512,12 +408,11 @@ start_stone_main() {
     fi
 }
 
-configure_tuya_motion
-start_telnetd
+"$SD/custom/scripts/start_ssh.sh" "$SD" </dev/null >> "$LOGDIR/ssh.log" 2>&1 &
 start_stone_main
 sleep 2
 start_stream_relay
-start_onvif
+start_onvif wlan0 LSC%20Outdoor%20Camera motion
 start_pir_motion_watcher
 start_aic_forward
 start_log_pruner
@@ -566,40 +461,6 @@ while true; do
 done
 """
 
-
-ONVIF_CONFIG = """model=LSC Outdoor Camera
-manufacturer=LSC
-firmware_ver=LSC-T23-stock-plus-local
-hardware_id=Ingenic T23
-serial_num=LSC-T23
-ifs=wlan0
-port=8899
-scope=onvif://www.onvif.org/Profile/Streaming
-scope=onvif://www.onvif.org/Profile/T
-scope=onvif://www.onvif.org/hardware/LSC-T23
-scope=onvif://www.onvif.org/name/LSC%20Outdoor%20Camera
-user=admin
-password=admin
-adv_enable_media2=0
-adv_fault_if_unknown=0
-adv_fault_if_set=0
-adv_synology_nvr=0
-name=Profile_0
-width=1920
-height=1080
-url=rtsp://%s:8554/main_ch
-snapurl=http://%s:8899/snapshot.jpg
-type=H264
-audio_encoder=NONE
-audio_decoder=NONE
-ptz=0
-events=3
-topic=tns1:VideoSource/MotionAlarm
-source_name=Source
-source_type=tt:ReferenceToken
-source_value=VideoSourceToken
-input_file=/tmp/onvif_notify_server/motion_alarm
-"""
 
 
 def elf32_load_segments(data: bytes) -> list[tuple[int, int, int]]:
@@ -724,108 +585,35 @@ def build_tuya_dat(command: bytes, saved_ra: int) -> bytes:
     return bytes(field) + b",B,C,D,\n"
 
 
+def bootstrap_trigger(stone_main: Path) -> bytes:
+    """Build tuya.dat for a stock 1K running exactly this stone/main."""
+    return build_tuya_dat(BOOTSTRAP_COMMAND, discover_system_sp20_gadget(stone_main))
+
+
 def chmod_exec(path: Path) -> None:
     path.chmod(path.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
 
-def copy_aic_filter(mount: Path) -> None:
-    src = Path(__file__).resolve().parents[1] / "build" / "mipsel" / "bin" / "aic_filter"
-    if not src.is_file():
-        raise SystemExit(f"missing {src}; run ./tools/compile.sh first")
-
-    dst = mount / "custom" / "bin" / "aic_filter"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    chmod_exec(dst)
-
-
-def copy_stream_relay(mount: Path) -> None:
-    src = Path(__file__).resolve().parents[1] / "build" / "mipsel" / "bin" / "stone_dump_relay"
-    if not src.is_file():
-        raise SystemExit(f"missing {src}; run ./tools/compile.sh first")
-
-    dst = mount / "custom" / "bin" / "stone_dump_relay"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    chmod_exec(dst)
-
-
-def copy_patch_helper(mount: Path) -> None:
-    src = Path(__file__).resolve().parents[1] / "build" / "mipsel" / "bin" / "patch_stone_main"
-    if not src.is_file():
-        raise SystemExit(f"missing {src}; run ./tools/compile.sh first")
-
-    dst = mount / "custom" / "bin" / "patch_stone_main"
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    chmod_exec(dst)
-
-
-def copy_onvif_files(mount: Path) -> None:
-    root = Path(__file__).resolve().parents[1]
-    bin_dir = root / "build" / "mipsel" / "bin"
-    onvif_src = root / "build" / "third_party" / "onvif_simple_server"
-    bin_names = ("onvif_cgi_httpd", "onvif_simple_server", "onvif_notify_server", "wsd_simple_server")
-    asset_dirs = (
-        "device_service_files",
-        "deviceio_service_files",
-        "events_service_files",
-        "generic_files",
-        "media2_service_files",
-        "media_service_files",
-        "notify_files",
-        "ptz_service_files",
-        "wsd_files",
-    )
-
-    for name in bin_names:
-        src = bin_dir / name
-        if not src.is_file():
-            raise SystemExit(f"missing {src}; run ./tools/compile.sh first")
-        dst = mount / "custom" / "bin" / name
-        dst.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src, dst)
-        chmod_exec(dst)
-
-    if not onvif_src.is_dir():
-        raise SystemExit(f"missing {onvif_src}; run ./tools/compile.sh first")
-
-    dst_root = mount / "custom" / "onvif"
-    dst_root.mkdir(parents=True, exist_ok=True)
-    (dst_root / "onvif_simple_server.conf").write_text(ONVIF_CONFIG, encoding="ascii")
-
-    for name in asset_dirs:
-        src = onvif_src / name
-        if not src.is_dir():
-            raise SystemExit(f"missing ONVIF asset directory {src}")
-        shutil.copytree(src, dst_root / name, dirs_exist_ok=True)
-
-    for xml in (dst_root / "device_service_files").glob("*.xml"):
-        data = xml.read_text(encoding="ascii")
-        data = data.replace('UsernameToken="false"', 'UsernameToken="true"')
-        data = data.replace("MaxUsers=\"0\"", "MaxUsers=\"1\"")
-        data = data.replace("MaxUserNameLength=\"0\"", "MaxUserNameLength=\"32\"")
-        data = data.replace("MaxPasswordLength=\"0\"", "MaxPasswordLength=\"64\"")
-        xml.write_text(data, encoding="ascii")
-
-    notify_xml = dst_root / "notify_files" / "Notify.xml"
-    data = notify_xml.read_text(encoding="ascii")
-    if 'xmlns:tns1="http://www.onvif.org/ver10/topics"' not in data:
-        data = data.replace(
-            'xmlns:tt="http://www.onvif.org/ver10/schema">',
-            'xmlns:tt="http://www.onvif.org/ver10/schema"\n'
-            '                   xmlns:tns1="http://www.onvif.org/ver10/topics">',
-        )
-        notify_xml.write_text(data, encoding="ascii")
-
+def copy_t23_tools(mount: Path, build_dir: Path) -> None:
+    binary_dir = mount / "custom/bin"
+    binary_dir.mkdir(parents=True, exist_ok=True)
+    for program in ("aic_filter", "stone_dump_relay", "patch_stone_main"):
+        source = build_dir / "mipsel/bin" / program
+        if not source.is_file():
+            raise ValueError(f"Missing {source}. Run ./tools/compile.sh 1k first.")
+        target = binary_dir / program
+        shutil.copyfile(source, target)
+        chmod_exec(target)
 
 def script_with_options(script: str, *, stone_low_power: bool) -> str:
     return script.replace("__STONE_LOW_POWER__", "1" if stone_low_power else "0")
 
 
-def write_mount(mount: Path, payload: bytes | None, *, stone_low_power: bool) -> None:
+def write_mount(mount: Path, payload: bytes | None, *, stone_low_power: bool,
+                build_dir: Path = BUILD) -> None:
     if not mount.is_dir():
         raise SystemExit(f"mountpoint is not a directory: {mount}")
+    install_ssh(mount, "1k", build_dir)
 
     (mount / "factory").mkdir(parents=True, exist_ok=True)
     (mount / "custom" / "scripts").mkdir(parents=True, exist_ok=True)
@@ -850,10 +638,8 @@ def write_mount(mount: Path, payload: bytes | None, *, stone_low_power: bool) ->
     entrypoint.write_text(script_with_options(T23_ENTRYPOINT, stone_low_power=stone_low_power), encoding="ascii")
     chmod_exec(entrypoint)
 
-    copy_aic_filter(mount)
-    copy_stream_relay(mount)
-    copy_patch_helper(mount)
-    copy_onvif_files(mount)
+    copy_t23_tools(mount, build_dir)
+    copy_onvif(mount, "1k", build_dir)
 
 
 def main() -> int:
@@ -907,7 +693,7 @@ def main() -> int:
     print(f"wrote {mount / 'factory' / 'firstboot.sh'}")
     print(f"wrote {mount / 'custom' / 'scripts' / 'entrypoint_t23.sh'}")
     print(f"stone low power: {'enabled' if args.stone_low_power else 'disabled'}")
-    print("telnet: telnet <camera-ip> 2323")
+    print("SSH: ssh root@CAMERA_IP")
     print("RTSP main stream: rtsp://<camera-ip>:8554/main_ch")
     print("ONVIF device service: http://<camera-ip>:8899/onvif/device_service")
     print("raw H264 main stream: nc <camera-ip> 8555 > stream.h264")

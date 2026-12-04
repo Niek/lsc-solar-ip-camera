@@ -10,6 +10,7 @@ RUN dpkg --add-architecture mipsel \
         file \
         gcc-mipsel-linux-gnu \
         libc6-dev-mipsel-cross \
+        libcrypt-dev:mipsel \
         libmbedtls-dev:mipsel \
         make \
     && rm -rf /var/lib/apt/lists/*
