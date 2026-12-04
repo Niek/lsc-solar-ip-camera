@@ -150,6 +150,19 @@ same account and output directory. Set `TUYA_EMAIL`, `TUYA_PASSWORD` and
 `TUYA_COUNTRY` in the ignored `.env` and use `uv run --env-file .env …` to reuse
 credentials. Press Ctrl+C to end an unattended preview.
 
+## Development
+
+Run the offline tests with [uv](https://docs.astral.sh/uv/), which also provides
+the Tuya tools' dependencies:
+
+```sh
+uv run --no-project --with tuya-mobile==1.2.0 python -m unittest discover -s tests
+```
+
+Plain `python3 -m unittest discover -s tests` skips the Tuya tool tests. The
+camera startup scripts live in `tools/src/*.sh`; `prepare_sd.py` copies them
+and writes the power setting to `custom/config.sh`.
+
 ## Credits
 
 - 1K support builds on [lsc-tuya-toolkit](https://github.com/tasarren/lsc-tuya-toolkit) and [smolRTSP](https://github.com/OpenIPC/smolrtsp).

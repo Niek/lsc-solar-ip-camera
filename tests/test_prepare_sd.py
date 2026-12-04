@@ -1,6 +1,8 @@
 """Offline checks for the 1K first-time SD setup; uses a synthetic stone/main."""
 import contextlib
 import io
+import shutil
+import subprocess
 from pathlib import Path
 import struct
 import sys
@@ -9,8 +11,8 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import build_sd_payload
-import build_tuya_dat_overflow as overflow
+import payload_1k as overflow
+import prepare_sd
 
 VADDR = 0x400000
 
@@ -38,7 +40,7 @@ class PrepareSdTests(unittest.TestCase):
     def prepare(self, *args):
         with patch.object(sys, "argv", ["prepare_sd.py", *map(str, args)]):
             with contextlib.redirect_stdout(io.StringIO()):
-                build_sd_payload.main(bundled=True)
+                prepare_sd.main()
 
     def test_first_time_1k_setup_writes_trigger(self):
         data, gadget = synthetic_stone_main()
@@ -74,6 +76,38 @@ class PrepareSdTests(unittest.TestCase):
             with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.prepare("1k", "--stone-main", stone, Path(directory) / "card")
             self.assertFalse((Path(directory) / "card/tuya.dat").exists())
+
+    def test_power_policy_is_written_to_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for model, flag, expected in (("1k", [], "STONE_LOW_POWER=1"),
+                                          ("1k", ["--no-low-power"], "STONE_LOW_POWER=0"),
+                                          ("2k", [], "KEEP_AWAKE=0"),
+                                          ("2k", ["--no-low-power"], "KEEP_AWAKE=1")):
+                card = Path(directory) / f"{model}{len(flag)}"
+                self.prepare(model, *flag, card)
+                self.assertIn(expected + "\n", (card / "custom/config.sh").read_text())
+
+    def test_2k_payload_uses_stock_sd_hook(self):
+        with tempfile.TemporaryDirectory() as directory:
+            card = Path(directory) / "card"
+            self.prepare("2k", card)
+            self.assertTrue((card / "test_shell/lsc.sh").is_file())
+            self.assertTrue((card / "custom/bin/lsc2k-h264").is_file())
+            self.assertFalse((card / "factory").exists())
+
+    @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
+    def test_camera_scripts_pass_shellcheck(self):
+        with tempfile.TemporaryDirectory() as directory:
+            scripts = []
+            for model in ("1k", "2k"):
+                card = Path(directory) / model
+                self.prepare(model, card)
+                scripts += [path for path in card.rglob("*")
+                            if path.is_file() and path.read_bytes().startswith((b"#!/bin/sh", b"# "))
+                            and path.suffix in ("", ".sh")]
+            result = subprocess.run(["shellcheck", "-s", "sh", "-S", "warning", *map(str, scripts)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":

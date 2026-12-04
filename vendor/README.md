@@ -36,4 +36,5 @@ docker build -t lsc-tuya-armel-builder:bookworm -f tools/docker/armel-builder.Do
 ./tools/bundle_sd_tools.py
 ```
 
-Use `tools/build_sd_payload.py` to test local build outputs before rebundling.
+Use `tools/prepare_sd.py --local-build` to test local build outputs before
+rebundling.

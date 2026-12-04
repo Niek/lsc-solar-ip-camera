@@ -10,7 +10,10 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-import fetch_tuya_ota as ota
+try:
+    import fetch_tuya_ota as ota
+except ModuleNotFoundError as error:
+    raise unittest.SkipTest(f"{error.name} missing; run with uv, see README") from error
 
 
 class DiscoveryTests(unittest.IsolatedAsyncioTestCase):

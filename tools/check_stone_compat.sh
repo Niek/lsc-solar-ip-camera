@@ -54,11 +54,9 @@ if "$HOST_PATCHER" --keep-low-power "$HIGH_COPY" >/dev/null 2>&1; then
     exit 1
 fi
 
-mkdir "$PAYLOAD"
-"$ROOT/tools/build_tuya_dat_overflow.py" --stone-main "$STONE" "$PAYLOAD"
+python3 "$ROOT/tools/prepare_sd.py" 1k --local-build --stone-main "$STONE" "$PAYLOAD"
 
 env PYTHONDONTWRITEBYTECODE=1 python3 - "$ROOT" "$STONE" "$PAYLOAD" "$HOST_PATCHER" "$LOW_COPY" "$HIGH_COPY" <<'PY'
-import importlib.util
 import re
 import struct
 import subprocess
@@ -71,12 +69,8 @@ payload_dir = Path(sys.argv[3])
 patcher = sys.argv[4]
 low_copy = Path(sys.argv[5])
 high_copy = Path(sys.argv[6])
-builder_path = root / "tools" / "build_tuya_dat_overflow.py"
-sys.path.insert(0, str(builder_path.parent))
-spec = importlib.util.spec_from_file_location("lsc_payload_builder", builder_path)
-builder = importlib.util.module_from_spec(spec)
-assert spec.loader is not None
-spec.loader.exec_module(builder)
+sys.path.insert(0, str(root / "tools"))
+import payload_1k as builder
 
 data = stone.read_bytes()
 check = subprocess.run([patcher, "--check", str(stone)], check=True, capture_output=True, text=True)

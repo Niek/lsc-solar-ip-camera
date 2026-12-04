@@ -1,76 +1,80 @@
-"""ONVIF files and startup shared by the Ingenic and Anyka SD payloads."""
+"""Files shared by the 1K (Ingenic T23) and 2K (Anyka AK3918) SD payloads."""
 from pathlib import Path
-import shutil
 import tarfile
+from typing import NamedTuple
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILD = ROOT / "build"
+SCRIPTS = ROOT / "tools/src"
 ONVIF_SOURCE = ROOT / "vendor/sources/onvif_simple_server.tar.gz"
 
-START_ONVIF = r'''start_onvif() {
-    onvif_bin="$SD/custom/bin"
-    onvif_root="$SD/custom/onvif"
-    onvif_config="$onvif_root/onvif_simple_server.conf"
+COMMON_PROGRAMS = ("dropbearmulti", "onvif_cgi_httpd", "onvif_simple_server", "wsd_simple_server")
 
-    if [ ! -x "$onvif_bin/onvif_cgi_httpd" ] ||
-       [ ! -x "$onvif_bin/onvif_simple_server" ] || [ ! -f "$onvif_config" ]; then
-        log "ONVIF files missing"
-        return
-    fi
 
-    if [ "${3:-}" = motion ]; then
-        mkdir -p /tmp/onvif_notify_server
-        rm -f /tmp/onvif_notify_server/motion_alarm
-        "$onvif_bin/onvif_notify_server" -c "$onvif_config" \
-            -t "$onvif_root/notify_files" -p /tmp/onvif_notify_server.pid -f \
-            >> "$LOGDIR/onvif_notify_server.log" 2>&1 &
-    fi
-    "$onvif_bin/onvif_cgi_httpd" >> "$LOGDIR/onvif_httpd.log" 2>&1 &
+class Model(NamedTuple):
+    arch: str
+    name: str
+    hardware: str
+    hardware_id: str
+    interface: str
+    width: int
+    height: int
+    stream: str
+    programs: tuple[str, ...]
 
-    # The interface or multicast can come up after the SD hook.
-    (
-        attempts=0
-        while [ "$attempts" -lt 45 ]; do
-            if ps | grep '[w]sd_simple_server' >/dev/null 2>&1; then
-                exit 0
-            fi
-            "$onvif_bin/wsd_simple_server" -i "$1" -x "http://%s:8899/onvif/device_service" \
-                -m "$2" -n LSC -p /tmp/wsd_simple_server.pid -t "$onvif_root/wsd_files" -f \
-                >> "$LOGDIR/wsd_simple_server.log" 2>&1 &
-            pid=$!
-            sleep 3
-            if kill -0 "$pid" 2>/dev/null; then
-                exit 0
-            fi
-            attempts=$((attempts + 1))
-            sleep 2
-        done
-        log "ONVIF WS-Discovery failed after retries"
-    ) &
-}
-'''
 
 MODELS = {
-    "1k": ("mipsel", "LSC Outdoor Camera", "Ingenic T23", "LSC-T23", "wlan0", 1920, 1080, "main_ch"),
-    "2k": ("armel", "LSC Solar 2K", "Anyka AK3918AV130", "LSC-AK3918", "iot0", 2304, 1296, "live"),
+    "1k": Model("mipsel", "LSC Outdoor Camera", "Ingenic T23", "LSC-T23", "wlan0", 1920, 1080,
+                "main_ch", COMMON_PROGRAMS + ("aic_filter", "onvif_notify_server",
+                                              "patch_stone_main", "stone_dump_relay")),
+    "2k": Model("armel", "LSC Solar 2K", "Anyka AK3918AV130", "LSC-AK3918", "iot0", 2304, 1296,
+                "live", COMMON_PROGRAMS + ("ak3918_keep_awake",)),
 }
+
+
+def install(root: Path, relative: str, data: bytes, mode: int = 0o644) -> None:
+    target = root / relative
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(data)
+    target.chmod(mode)
+
+
+def install_script(root: Path, relative: str, script: str) -> None:
+    install(root, relative, (SCRIPTS / script).read_bytes(), 0o755)
+
+
+def install_common(root: Path, model: str, build_dir: Path, config: dict[str, int]) -> None:
+    """Camera programs, SSH and ONVIF startup, and the settings the scripts source."""
+    spec = MODELS[model]
+    sources = [build_dir / spec.arch / "bin" / program for program in spec.programs]
+    if any(not source.is_file() for source in sources):
+        raise ValueError(f"Missing {model} camera build. Run ./tools/compile.sh {model} first.")
+    for source in sources:
+        install(root, f"custom/bin/{source.name}", source.read_bytes(), 0o755)
+    install_script(root, "custom/scripts/start_ssh.sh", "start_ssh.sh")
+    install_script(root, "custom/scripts/onvif.sh", "onvif.sh")
+    settings = ("# Settings sourced by the startup scripts; written by tools/prepare_sd.py.\n"
+                "# shellcheck shell=sh disable=SC2034\n")
+    settings += "".join(f"{key}={value}\n" for key, value in config.items())
+    install(root, "custom/config.sh", settings.encode("ascii"))
+    copy_onvif_templates(root, model)
 
 
 def configuration(model: str) -> str:
-    _, name, hardware, hardware_id, interface, width, height, stream = MODELS[model]
+    spec = MODELS[model]
     scopes = "scope=onvif://www.onvif.org/Profile/Streaming\n"
     if model == "1k":
         scopes += "scope=onvif://www.onvif.org/Profile/T\n"
-    config = f"""model={name}
+    config = f"""model={spec.name}
 manufacturer=LSC
-firmware_ver={hardware_id}-stock-plus-local
-hardware_id={hardware}
-serial_num={hardware_id}
-ifs={interface}
+firmware_ver={spec.hardware_id}-stock-plus-local
+hardware_id={spec.hardware}
+serial_num={spec.hardware_id}
+ifs={spec.interface}
 port=8899
-{scopes}scope=onvif://www.onvif.org/hardware/{hardware_id}
-scope=onvif://www.onvif.org/name/{quote(name)}
+{scopes}scope=onvif://www.onvif.org/hardware/{spec.hardware_id}
+scope=onvif://www.onvif.org/name/{quote(spec.name)}
 user=admin
 password=admin
 adv_enable_media2=0
@@ -78,9 +82,9 @@ adv_fault_if_unknown=0
 adv_fault_if_set=0
 adv_synology_nvr=0
 name=Profile_0
-width={width}
-height={height}
-url=rtsp://%s:8554/{stream}
+width={spec.width}
+height={spec.height}
+url=rtsp://%s:8554/{spec.stream}
 """
     if model == "1k":
         config += "snapurl=http://%s:8899/snapshot.jpg\n"
@@ -96,26 +100,13 @@ input_file=/tmp/onvif_notify_server/motion_alarm
     return config
 
 
-def copy_onvif(root: Path, model: str, build_dir: Path = BUILD) -> None:
-    arch = MODELS[model][0]
-    binary_dir = root / "custom/bin"
+def copy_onvif_templates(root: Path, model: str) -> None:
     templates = root / "custom/onvif"
-    programs = ["onvif_cgi_httpd", "onvif_simple_server", "wsd_simple_server"]
     folders = ["device_service_files", "deviceio_service_files", "events_service_files",
                "generic_files", "media2_service_files", "media_service_files",
                "ptz_service_files", "wsd_files"]
     if model == "1k":
-        programs.append("onvif_notify_server")
         folders.append("notify_files")
-    sources = [build_dir / arch / "bin" / program for program in programs]
-    if any(not source.is_file() for source in sources):
-        raise ValueError(f"Missing {model} ONVIF build. Run ./tools/compile.sh {model} first.")
-
-    binary_dir.mkdir(parents=True, exist_ok=True)
-    for source in sources:
-        target = binary_dir / source.name
-        shutil.copyfile(source, target)
-        target.chmod(0o755)
 
     with tarfile.open(ONVIF_SOURCE) as archive:
         for member in archive:
