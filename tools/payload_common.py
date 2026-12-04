@@ -9,7 +9,9 @@ BUILD = ROOT / "build"
 SCRIPTS = ROOT / "tools/src"
 ONVIF_SOURCE = ROOT / "vendor/sources/onvif_simple_server.tar.gz"
 
-COMMON_PROGRAMS = ("dropbearmulti", "onvif_cgi_httpd", "onvif_simple_server", "wsd_simple_server")
+COMMON_PROGRAMS = (
+    "dropbearmulti", "onvif_cgi_httpd", "onvif_simple_server", "rtsp_server", "wsd_simple_server",
+)
 
 
 class Model(NamedTuple):
@@ -20,16 +22,14 @@ class Model(NamedTuple):
     interface: str
     width: int
     height: int
-    stream: str
     programs: tuple[str, ...]
 
 
 MODELS = {
     "1k": Model("mipsel", "LSC Outdoor Camera", "Ingenic T23", "LSC-T23", "wlan0", 1920, 1080,
-                "main_ch", COMMON_PROGRAMS + ("aic_filter", "onvif_notify_server",
-                                              "patch_stone_main", "stone_dump_relay")),
+                COMMON_PROGRAMS + ("aic_filter", "onvif_notify_server", "patch_stone_main")),
     "2k": Model("armel", "LSC Solar 2K", "Anyka AK3918AV130", "LSC-AK3918", "iot0", 2304, 1296,
-                "live", COMMON_PROGRAMS + ("ak3918_keep_awake",)),
+                COMMON_PROGRAMS + ("ak3918_keep_awake",)),
 }
 
 
@@ -84,7 +84,7 @@ adv_synology_nvr=0
 name=Profile_0
 width={spec.width}
 height={spec.height}
-url=rtsp://%s:8554/{spec.stream}
+url=rtsp://%s:8554/main_ch
 """
     if model == "1k":
         config += "snapurl=http://%s:8899/snapshot.jpg\n"

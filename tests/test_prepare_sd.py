@@ -92,8 +92,16 @@ class PrepareSdTests(unittest.TestCase):
             card = Path(directory) / "card"
             self.prepare("2k", card)
             self.assertTrue((card / "test_shell/lsc.sh").is_file())
-            self.assertTrue((card / "custom/bin/lsc2k-h264").is_file())
+            self.assertTrue((card / "custom/bin/rtsp_server").is_file())
             self.assertFalse((card / "factory").exists())
+
+    def test_both_models_serve_main_ch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for model in ("1k", "2k"):
+                card = Path(directory) / model
+                self.prepare(model, card)
+                config = (card / "custom/onvif/onvif_simple_server.conf").read_text()
+                self.assertIn("url=rtsp://%s:8554/main_ch\n", config)
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
     def test_camera_scripts_pass_shellcheck(self):

@@ -7,16 +7,17 @@ stock Wi-Fi, recording and Tuya operation.
 | --- | --- | --- |
 | Box | <a href="assets/camera-1k.png"><img src="assets/camera-1k.png" alt="LSC Smart Solar IP Camera 1K box" width="120"></a> | <a href="assets/camera-2k.png"><img src="assets/camera-2k.png" alt="LSC Smart Solar IP Camera 2K box" width="120"></a> |
 | Board | Ingenic T23, MIPS | Anyka AK3918AV130, ARM |
-| RTSP over TCP | `rtsp://CAMERA_IP:8554/main_ch` | `rtsp://CAMERA_IP:8554/live` |
+| RTSP | `rtsp://CAMERA_IP:8554/main_ch` | `rtsp://CAMERA_IP:8554/main_ch` |
 | ONVIF | Discovery, video, snapshots and motion | Discovery and video profile |
 | Shell | SSH on `22`, root without password | SSH on `22`, root without password |
 | First boot from stock | SD card with firmware-specific setup files | SD card using the stock SD startup hook |
 | Toolkit updates | SD card or SCP | SD card or SCP |
 
 ONVIF uses `http://CAMERA_IP:8899/onvif/device_service` and `admin` / `admin` on
-both models. Use the camera services on a trusted LAN. The 2K server provides
-one 2304×1296 H.264 stream to one client at a time. Use a client that reconnects
-if a capture gap ends the RTSP session.
+both models. Use the camera services on a trusted LAN. Both models run the
+same RTSP server for up to four clients, over TCP or UDP, and also offer raw
+H.264 on TCP `8555`. The 1K streams 1920×1080 and the 2K 2304×1296. The server
+ignores the URL path, so older 2K setups using `/live` keep working.
 
 ## Install or update the toolkit
 
@@ -34,9 +35,6 @@ expects an empty output directory.
 Use the command for your model. The 2K uses the same command for the first
 install and every update. The 1K needs the extra step below once when starting
 from stock.
-
-The repo includes WDTY's `lsc2k-h264` binary from issue #3. It reads video from
-the stock encoder and serves RTSP. [2K RTSP release](https://github.com/Niek/lsc-solar-ip-camera/issues/3#issuecomment-7396080807)
 
 ### Extra step for a stock 1K
 
@@ -60,7 +58,7 @@ reboots into the toolkit. Keep the remaining files on the card.
 
 After a firmware update, the toolkit refreshes its patched copy on the next
 boot, so the card needs no new trigger. If the firmware layout is not
-recognized, the camera runs the stock executable with SSH and the RTSP relay
+recognized, the camera runs the stock executable with SSH and the RTSP server
 still started. To check another extracted `stone/main` offline, run
 `./tools/compile.sh 1k` and `./tools/check_stone_compat.sh PATH`.
 
@@ -98,8 +96,7 @@ Both payloads start SSH with password-free root login.
 ssh root@CAMERA_IP
 ```
 
-The 1K relay also offers raw H.264 on TCP `8555`. The 2K can show a terminal
-allocation notice and open the shell without job control. The camera saves its
+The 2K can show a terminal allocation notice and open the shell without job control. The camera saves its
 public host key to `ssh-lab-hostkey.pub` on the card.
 
 ### Keep the camera awake
@@ -163,10 +160,18 @@ Plain `python3 -m unittest discover -s tests` skips the Tuya tool tests. The
 camera startup scripts live in `tools/src/*.sh`; `prepare_sd.py` copies them
 and writes the power setting to `custom/config.sh`.
 
+`tools/src/rtsp_server.c` serves both models. On the 1K it reads the H.264 that
+the stock app writes to `/mnt/mountdir/dump.bs` while that file exists. On the
+2K the stock `app_media` sends every encoded frame to `app_boot` over TCP
+`127.0.0.1:5002`; each client process captures that loopback traffic with a
+packet socket and rebuilds the main-channel frames, without touching the stock
+processes.
+
 ## Credits
 
-- 1K support builds on [lsc-tuya-toolkit](https://github.com/tasarren/lsc-tuya-toolkit) and [smolRTSP](https://github.com/OpenIPC/smolrtsp).
-- WDTY and Jef contributed the [2K SD hook and RTSP work](https://github.com/Niek/lsc-solar-ip-camera/issues/3).
+- 1K support builds on [lsc-tuya-toolkit](https://github.com/tasarren/lsc-tuya-toolkit).
+- Both models use [smolRTSP](https://github.com/OpenIPC/smolrtsp) for RTSP.
+- WDTY and Jef contributed the [2K SD hook and the first 2K RTSP work](https://github.com/Niek/lsc-solar-ip-camera/issues/3), which showed the video on the local `app_media` connection.
 - Both models use [onvif_simple_server](https://github.com/roleoroleo/onvif_simple_server) and [Dropbear](https://github.com/mkj/dropbear/releases/tag/DROPBEAR_2026.94).
 
 See [bundled sources and rebuild instructions](vendor/README.md) to refresh the

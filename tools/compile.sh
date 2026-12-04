@@ -20,18 +20,14 @@ sources=$(mktemp -d "build/$ARCH/sources.XXXXXX")
 trap 'rm -rf "$sources"' EXIT
 onvif_source="$sources/onvif_simple_server"
 dropbear_source="$sources/dropbear"
-for name in onvif_simple_server dropbear; do
+for name in onvif_simple_server dropbear smolrtsp; do
   mkdir "$sources/$name"
   tar -xzf "vendor/sources/$name.tar.gz" -C "$sources/$name"
 done
-if [[ "$MODEL" == 1k ]]; then
-  mkdir "$sources/smolrtsp"
-  tar -xzf vendor/sources/smolrtsp.tar.gz -C "$sources/smolrtsp"
-  for name in slice99 metalang99 datatype99 interface99; do
-    mkdir "$sources/$name"
-    tar -xzf "vendor/sources/$name.tar.gz" --strip-components=1 -C "$sources/$name"
-  done
-fi
+for name in slice99 metalang99 datatype99 interface99; do
+  mkdir "$sources/$name"
+  tar -xzf "vendor/sources/$name.tar.gz" --strip-components=1 -C "$sources/$name"
+done
 (cd "$onvif_source" && GIT_CEILING_DIRECTORIES="$ROOT/build/$ARCH" \
   git apply "$ROOT/tools/patches/onvif_simple_server-no-json-zlib.patch")
 (cd "$dropbear_source" && GIT_CEILING_DIRECTORIES="$ROOT/build/$ARCH" \
@@ -49,37 +45,33 @@ if [ "$MODEL" = 1k ]; then
   cc=mipsel-linux-gnu-gcc
   abi='-mips32r2 -mabi=32'
   sd=/tmp/mnt/sdcard
+  source_flags=
   for helper in aic_filter patch_stone_main; do
     "$cc" $abi -static -Os -s -Wall -Wextra -Werror -o "$bindir/$helper" "tools/src/$helper.c"
   done
-
-  cmake -S "$SOURCE_ROOT/smolrtsp" -B "$SOURCE_ROOT/smolrtsp-build" \
-    -DCMAKE_C_COMPILER="$cc" -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
-    -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
-    -DFETCHCONTENT_SOURCE_DIR_SLICE99="$PWD/$SOURCE_ROOT/slice99" \
-    -DFETCHCONTENT_SOURCE_DIR_METALANG99="$PWD/$SOURCE_ROOT/metalang99" \
-    -DFETCHCONTENT_SOURCE_DIR_DATATYPE99="$PWD/$SOURCE_ROOT/datatype99" \
-    -DFETCHCONTENT_SOURCE_DIR_INTERFACE99="$PWD/$SOURCE_ROOT/interface99" \
-    -DCMAKE_BUILD_TYPE=MinSizeRel -DSMOLRTSP_WITH_H264=ON \
-    -DSMOLRTSP_WITH_H265=OFF -DSMOLRTSP_WITH_H266=OFF \
-    -DSMOLRTSP_WITH_JPEG=OFF \
-    -DSMOLRTSP_WITH_JPEGXS=OFF -DSMOLRTSP_WITH_AV1=OFF
-  cmake --build "$SOURCE_ROOT/smolrtsp-build" --target smolrtsp -j"$(nproc)"
-  "$cc" $abi -static -Os -s -Wall -Wextra -Werror -DSMOLRTSP_WITH_H264 \
-    -I"$SOURCE_ROOT/smolrtsp/include" \
-    -I"$SOURCE_ROOT/slice99" \
-    -I"$SOURCE_ROOT/metalang99/include" \
-    -I"$SOURCE_ROOT/datatype99" \
-    -I"$SOURCE_ROOT/interface99" \
-    -o "$bindir/stone_dump_relay" tools/src/stone_dump_relay.c \
-    "$SOURCE_ROOT/smolrtsp-build/libsmolrtsp.a"
 else
   cc=arm-linux-gnueabi-gcc
   abi='-march=armv5te -mfloat-abi=soft'
   sd=/tmp/sdcard
+  source_flags=-DSOURCE_AK3918
   "$cc" $abi -static -Os -s -Wall -Wextra -Werror \
     -o "$bindir/ak3918_keep_awake" tools/src/ak3918_keep_awake.c
 fi
+
+# smolrtsp with only H.264, built from its sources like its CMake project does.
+smol="$SOURCE_ROOT/smolrtsp"
+smol_flags="-std=gnu99 -Os -ffunction-sections -fdata-sections -ftrack-macro-expansion=0
+  -DSMOLRTSP_WITH_H264 -I$smol/include -I$SOURCE_ROOT/slice99
+  -I$SOURCE_ROOT/metalang99/include -I$SOURCE_ROOT/datatype99 -I$SOURCE_ROOT/interface99"
+smol_objects=
+for src in $(cd "$smol" && find src -name '*.c' ! -name 'av1*' ! -name 'jpeg*' \
+             ! -name h265.c ! -name h266.c | sort); do
+  obj="$smol/$(echo "$src" | tr / _).o"
+  "$cc" $abi $smol_flags -c -o "$obj" "$smol/$src"
+  smol_objects="$smol_objects $obj"
+done
+"$cc" $abi -static -s -Wall -Wextra -Werror -Wl,--gc-sections $smol_flags $source_flags \
+  -o "$bindir/rtsp_server" tools/src/rtsp_server.c $smol_objects
 
 "$cc" $abi -static -Os -s -Wall -Wextra -Werror "-DCAMERA_SD_ROOT=\"$sd\"" \
   -o "$bindir/onvif_cgi_httpd" tools/src/onvif_cgi_httpd.c

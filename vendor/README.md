@@ -1,8 +1,7 @@
 # Bundled sources and tools
 
 `tools/prepare_sd.py` assembles an SD payload offline from
-`assets/camera-tools.zip`, the ONVIF templates in the source archive, and
-`assets/rtsp/lsc2k-h264` for the 2K.
+`assets/camera-tools.zip` and the ONVIF templates in the source archive.
 
 | Source archive | Upstream revision |
 | --- | --- |
@@ -16,8 +15,6 @@
 
 The original licenses are in the source archives. The camera tools also link
 against the Debian bookworm toolchain's glibc, libxcrypt and Mbed TLS libraries.
-The [2K archive notice](../assets/rtsp/NOTICE.md) accompanies the approved
-`lsc2k-h264` binary from the original release.
 
 ## Rebuild prebuilt tools
 

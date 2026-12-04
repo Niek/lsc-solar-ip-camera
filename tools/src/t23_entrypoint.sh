@@ -29,7 +29,7 @@ LOG_PRUNE_INTERVAL_SECONDS=60
 echo t23-entrypoint-start > /dev/console
 log "start"
 log "stone low power=$STONE_LOW_POWER"
-for run_log in stone-main.log ssh.log aic_filter.log stream_relay.log onvif_httpd.log wsd_simple_server.log onvif_simple_server.log onvif_notify_server.log video_motion.log pir_motion.log; do
+for run_log in stone-main.log ssh.log aic_filter.log rtsp_server.log onvif_httpd.log wsd_simple_server.log onvif_simple_server.log onvif_notify_server.log video_motion.log pir_motion.log; do
     : > "$LOGDIR/$run_log" 2>/dev/null || true
 done
 log "reset per-run logs"
@@ -86,10 +86,10 @@ start_aic_forward() {
     log "started AIC TCP forward pid=$!"
 }
 
-start_stream_relay() {
-    helper="$SD/custom/bin/stone_dump_relay"
+start_rtsp_server() {
+    helper="$SD/custom/bin/rtsp_server"
     if [ ! -x "$helper" ]; then
-        log "missing stream relay helper: $helper"
+        log "missing RTSP server: $helper"
         return
     fi
 
@@ -99,10 +99,10 @@ start_stream_relay() {
         motion_bytes=1
     fi
 
-    log "starting stream relay byte_motion=$motion_bytes"
-    echo stream-relay-start > /dev/console
-    STONE_MOTION_BYTES="$motion_bytes" "$helper" >> "$LOGDIR/stream_relay.log" 2>&1 &
-    log "started stream relay pid=$!"
+    log "starting RTSP server byte_motion=$motion_bytes"
+    echo rtsp-server-start > /dev/console
+    STONE_MOTION_BYTES="$motion_bytes" "$helper" >> "$LOGDIR/rtsp_server.log" 2>&1 &
+    log "started RTSP server pid=$!"
 }
 
 . "$SD/custom/scripts/onvif.sh"
@@ -277,7 +277,7 @@ start_stone_main() {
 "$SD/custom/scripts/start_ssh.sh" "$SD" </dev/null >> "$LOGDIR/ssh.log" 2>&1 &
 start_stone_main
 sleep 2
-start_stream_relay
+start_rtsp_server
 start_onvif wlan0 LSC%20Outdoor%20Camera motion
 start_pir_motion_watcher
 start_aic_forward

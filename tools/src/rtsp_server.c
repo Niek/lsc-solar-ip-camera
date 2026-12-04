@@ -1,3 +1,13 @@
+/*
+ * RTSP (port 8554) and raw Annex-B H.264 (port 8555) server for both cameras.
+ * The request path is ignored, so /main_ch and older URLs such as /live work.
+ *
+ * Video source, chosen at build time:
+ * - 1K (Ingenic T23): the stock app appends H.264 to dump.bs while it exists.
+ * - 2K (Anyka AK3918, -DSOURCE_AK3918): app_media streams media to app_boot
+ *   over TCP 127.0.0.1:5002; each client process captures that loopback
+ *   traffic passively and rebuilds the main channel's frames.
+ */
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -16,11 +26,38 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef SOURCE_AK3918
+#include <linux/filter.h>
+#include <linux/if_ether.h>
+#include <linux/if_packet.h>
+#include <net/if.h>
+#endif
+
 #include <smolrtsp.h>
 #include <smolrtsp/nal/h264.h>
 
 #define RAW_PORT 8555
 #define RTSP_PORT 8554
+#ifdef SOURCE_AK3918
+/* Main profile, level 5.0 (2304x1296). */
+#define SDP_PROFILE_LEVEL_ID "4d0032"
+#define AK_MEDIA_PORT 5002
+#define AK_FRAGMENT_HEADER 16
+#define AK_FRAGMENT_MAX 0x4000
+#define AK_FRAGMENT_COUNT_MAX 128
+#define AK_MEDIA_HEADER 24
+#define AK_TYPE_VIDEO 0x1000
+#define AK_MAIN_CHANNEL 0
+#define AK_MESSAGE_MAX (1024 * 1024)
+#define AK_STREAM_BUFFER (128 * 1024)
+#define AK_PACKET_MAX 65600
+#define AK_SOCKET_BUFFER (4 * 1024 * 1024)
+/* Follow another consumer's connection only after the current one goes quiet. */
+#define AK_FLOW_IDLE_MS 2000
+#else
+/* High profile, level 4.0 (1920x1080). */
+#define SDP_PROFILE_LEVEL_ID "640028"
+#endif
 #define DUMP_DIR "/mnt/mountdir"
 #define DUMP_PATH "/mnt/mountdir/dump.bs"
 #define DUMP_NEW_PATH "/mnt/mountdir/dump.bs.new"
@@ -55,6 +92,7 @@ typedef struct {
     int fd;
     SocketWriter writer;
     SmolRTSP_NalTransport *nal_transport;
+    bool started; /* an SPS was sent, so the client can decode what follows */
 } RtspSink;
 
 /*
@@ -127,7 +165,7 @@ static void set_motion_file(int active, size_t sample, uint32_t avg) {
 static int byte_motion_enabled(void) {
     const char *value = getenv("STONE_MOTION_BYTES");
 
-    return value == NULL || strcmp(value, "0") != 0;
+    return value != NULL && strcmp(value, "1") == 0;
 }
 
 static void motion_detector_update(MotionDetector *det, size_t sample) {
@@ -325,6 +363,18 @@ static int client_closed(int fd) {
     return ret == 0 || (ret < 0 && errno != EAGAIN && errno != EINTR);
 }
 
+/* A piece of Annex-B H.264. A complete chunk is one whole frame with its own timestamp. */
+typedef struct {
+    const unsigned char *data;
+    size_t len;
+    int complete;
+    uint32_t timestamp;
+} VideoChunk;
+
+#ifndef SOURCE_AK3918
+/*
+ * 1K source: dump.bs. Each reader follows it across rotations.
+ */
 /* stone appends frames to dump.bs only while the file exists. */
 static void start_dump(void) {
     int fd;
@@ -445,29 +495,368 @@ static ssize_t dump_read(DumpReader *reader, unsigned char *buf, size_t len) {
     return dump_open(reader, 0) < 0 ? -1 : 0;
 }
 
-static void relay_raw_client(int cfd) {
-    unsigned char buf[8192];
+typedef struct {
     DumpReader reader;
+    unsigned char buf[8192];
+} VideoSource;
+
+/* Start live: SPS and PPS precede every IDR, so playback begins at the next one. */
+static int source_open(VideoSource *src) {
+    return dump_open(&src->reader, 1);
+}
+
+/* Returns 1 with a chunk, 0 when nothing new arrived yet, or -1 on error. */
+static int source_read(VideoSource *src, VideoChunk *chunk) {
+    ssize_t n = dump_read(&src->reader, src->buf, sizeof(src->buf));
+
+    if (n <= 0) {
+        if (n == 0) {
+            usleep(20000);
+        }
+        return (int)n;
+    }
+    chunk->data = src->buf;
+    chunk->len = (size_t)n;
+    chunk->complete = 0;
+    chunk->timestamp = 0;
+    return 1;
+}
+
+static void source_close(VideoSource *src) {
+    dump_close(&src->reader);
+}
+
+#else /* SOURCE_AK3918 */
+
+/* app_media streams continuously, so there is no dump file to manage. */
+static void start_dump(void) {}
+static void stop_dump(void) {}
+
+/*
+ * The 127.0.0.1:5002 stream is a sequence of fragments:
+ *   "hh", u16 message seq, u16 0, u32 message length,
+ *   u16 fragment index (from 1), u16 fragment count, u16 fragment length
+ * (little-endian), each followed by its part of the message. A message has a
+ * 24-byte media header (u16 type at 4, u16 channel at 6, u32 time in ms at 12)
+ * and then one Annex-B frame (video) or G.711 audio.
+ */
+typedef struct {
+    int fd;
+    unsigned char *packet;
+    unsigned char *stream;
+    size_t stream_len;
+    unsigned char *message;
+    size_t message_len;
+    uint32_t message_total;
+    uint16_t message_seq;
+    uint16_t next_fragment; /* 0 while waiting for the start of a message */
+    int framed;             /* stream_len starts at a fragment header */
+    int tcp_synced;
+    uint32_t next_tcp_seq;
+    uint16_t flow_port;
+    long long flow_seen_ms;
+} VideoSource;
+
+static uint16_t le16(const unsigned char *p) {
+    return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+static uint32_t le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static uint16_t be16(const unsigned char *p) {
+    return (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static uint32_t be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) |
+           (uint32_t)p[3];
+}
+
+static int ak_fragment_header_valid(const unsigned char *p) {
+    uint32_t total = le32(p + 6);
+    uint16_t index = le16(p + 10);
+    uint16_t count = le16(p + 12);
+    uint16_t len = le16(p + 14);
+
+    return p[0] == 'h' && p[1] == 'h' && le16(p + 4) == 0 && total > 0 &&
+           total <= AK_MESSAGE_MAX && count > 0 && count <= AK_FRAGMENT_COUNT_MAX &&
+           index >= 1 && index <= count && len > 0 && len <= AK_FRAGMENT_MAX &&
+           len <= total;
+}
+
+static void ak_lose_sync(VideoSource *src) {
+    src->framed = 0;
+    src->next_fragment = 0;
+}
+
+/* Adds one fragment; returns 1 when it completes a main-channel video frame. */
+static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chunk) {
+    uint16_t seq = le16(p + 2);
+    uint32_t total = le32(p + 6);
+    uint16_t index = le16(p + 10);
+    uint16_t count = le16(p + 12);
+    uint16_t len = le16(p + 14);
+    const unsigned char *m = src->message;
+
+    if (index == 1) {
+        src->message_len = 0;
+        src->message_total = total;
+        src->message_seq = seq;
+        src->next_fragment = 1;
+    }
+    if (index != src->next_fragment || seq != src->message_seq ||
+        total != src->message_total || src->message_len + len > total) {
+        src->next_fragment = 0;
+        return 0;
+    }
+    memcpy(src->message + src->message_len, p + AK_FRAGMENT_HEADER, len);
+    src->message_len += len;
+    src->next_fragment++;
+    if (index < count) {
+        return 0;
+    }
+    src->next_fragment = 0;
+    if (src->message_len != total || total <= AK_MEDIA_HEADER ||
+        le16(m + 4) != AK_TYPE_VIDEO || le16(m + 6) != AK_MAIN_CHANNEL) {
+        return 0;
+    }
+    chunk->data = m + AK_MEDIA_HEADER;
+    chunk->len = total - AK_MEDIA_HEADER;
+    chunk->complete = 1;
+    chunk->timestamp = le32(m + 12) * (RTP_CLOCK / 1000U);
+    return 1;
+}
+
+/* Consumes buffered stream bytes; returns 1 with a frame, 0 when it needs more data. */
+static int ak_next_frame(VideoSource *src, VideoChunk *chunk) {
+    size_t pos = 0;
+    int found = 0;
+
+    while (!found) {
+        const unsigned char *p = src->stream + pos;
+        size_t avail = src->stream_len - pos;
+        uint16_t len;
+
+        if (!src->framed) {
+            /* After a gap, resynchronise on the first fragment of a message. */
+            while (avail >= AK_FRAGMENT_HEADER &&
+                   !(ak_fragment_header_valid(p) && le16(p + 10) == 1)) {
+                p++;
+                avail--;
+            }
+            pos = (size_t)(p - src->stream);
+            if (avail < AK_FRAGMENT_HEADER) {
+                break;
+            }
+            src->framed = 1;
+        }
+        if (avail < AK_FRAGMENT_HEADER) {
+            break;
+        }
+        if (!ak_fragment_header_valid(p)) {
+            ak_lose_sync(src);
+            pos++;
+            continue;
+        }
+        len = le16(p + 14);
+        if (avail < AK_FRAGMENT_HEADER + (size_t)len) {
+            break;
+        }
+        found = ak_fragment(src, p, chunk);
+        pos += AK_FRAGMENT_HEADER + (size_t)len;
+    }
+    memmove(src->stream, src->stream + pos, src->stream_len - pos);
+    src->stream_len -= pos;
+    return found;
+}
+
+/* Appends a TCP segment from app_media in sequence order; a gap forces a resync. */
+static void ak_tcp_segment(VideoSource *src, uint16_t port, uint32_t seq, int syn,
+                           const unsigned char *data, size_t len) {
+    long long now = monotonic_ms();
+    int32_t diff;
+
+    if (src->tcp_synced && port != src->flow_port) {
+        if (now - src->flow_seen_ms < AK_FLOW_IDLE_MS) {
+            return;
+        }
+        src->tcp_synced = 0;
+    }
+    if (syn) {
+        src->tcp_synced = 0;
+        seq++;
+    }
+    if (!src->tcp_synced) {
+        src->tcp_synced = 1;
+        src->flow_port = port;
+        src->next_tcp_seq = seq;
+        src->stream_len = 0;
+        ak_lose_sync(src);
+    }
+    src->flow_seen_ms = now;
+
+    diff = (int32_t)(seq - src->next_tcp_seq);
+    if (diff > 0) {
+        src->stream_len = 0;
+        ak_lose_sync(src);
+        src->next_tcp_seq = seq;
+    } else if (diff < 0) {
+        /* Retransmission: keep only bytes not seen yet. */
+        if ((size_t)-(int64_t)diff >= len) {
+            return;
+        }
+        data += -(int64_t)diff;
+        len -= (size_t)-(int64_t)diff;
+    }
+    if (len == 0) {
+        return;
+    }
+    if (src->stream_len + len > AK_STREAM_BUFFER) {
+        src->stream_len = 0;
+        ak_lose_sync(src);
+    }
+    memcpy(src->stream + src->stream_len, data, len);
+    src->stream_len += len;
+    src->next_tcp_seq += (uint32_t)len;
+}
+
+static void ak_packet(VideoSource *src, const unsigned char *ip, size_t len) {
+    const unsigned char *tcp;
+    size_t ihl;
+    size_t total;
+    size_t doff;
+
+    if (len < 20 || (ip[0] >> 4) != 4) {
+        return;
+    }
+    ihl = (size_t)(ip[0] & 0x0f) * 4;
+    total = be16(ip + 2);
+    if (ihl < 20 || total < ihl + 20 || total > len || ip[9] != IPPROTO_TCP ||
+        (be16(ip + 6) & 0x3fff) != 0) {
+        return;
+    }
+    tcp = ip + ihl;
+    doff = (size_t)(tcp[12] >> 4) * 4;
+    if (be16(tcp) != AK_MEDIA_PORT || doff < 20 || ihl + doff > total) {
+        return;
+    }
+    ak_tcp_segment(src, be16(tcp + 2), be32(tcp + 4), (tcp[13] & 0x02) != 0, tcp + doff,
+                   total - ihl - doff);
+}
+
+static void source_close(VideoSource *src) {
+    if (src->fd >= 0) {
+        close(src->fd);
+        src->fd = -1;
+    }
+    free(src->packet);
+    free(src->stream);
+    free(src->message);
+    src->packet = src->stream = src->message = NULL;
+}
+
+static int source_open(VideoSource *src) {
+    /* Keep incoming IPv4 TCP segments from port 5002; drop the loopback's outgoing copy. */
+    static struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (uint32_t)(SKF_AD_OFF + SKF_AD_PKTTYPE)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, PACKET_OUTGOING, 8, 0),
+        BPF_STMT(BPF_LD | BPF_B | BPF_ABS, 9),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, IPPROTO_TCP, 0, 6),
+        BPF_STMT(BPF_LD | BPF_H | BPF_ABS, 6),
+        BPF_JUMP(BPF_JMP | BPF_JSET | BPF_K, 0x3fff, 4, 0),
+        BPF_STMT(BPF_LDX | BPF_B | BPF_MSH, 0),
+        BPF_STMT(BPF_LD | BPF_H | BPF_IND, 0),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AK_MEDIA_PORT, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, AK_PACKET_MAX),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog prog = {sizeof(code) / sizeof(code[0]), code};
+    struct sockaddr_ll addr;
+    struct timeval tv = {0, 100000};
+    int size = AK_SOCKET_BUFFER;
+
+    memset(src, 0, sizeof(*src));
+    src->packet = malloc(AK_PACKET_MAX);
+    src->stream = malloc(AK_STREAM_BUFFER);
+    src->message = malloc(AK_MESSAGE_MAX);
+    /* Protocol 0 receives nothing until bind, so no packet skips the filter. */
+    src->fd = socket(AF_PACKET, SOCK_DGRAM, 0);
+    if (src->packet == NULL || src->stream == NULL || src->message == NULL || src->fd < 0) {
+        perror("loopback capture");
+        source_close(src);
+        return -1;
+    }
+    if (setsockopt(src->fd, SOL_SOCKET, SO_ATTACH_FILTER, &prog, sizeof(prog)) < 0) {
+        perror("attach filter");
+        source_close(src);
+        return -1;
+    }
+    if (setsockopt(src->fd, SOL_SOCKET, SO_RCVBUFFORCE, &size, sizeof(size)) < 0) {
+        setsockopt(src->fd, SOL_SOCKET, SO_RCVBUF, &size, sizeof(size));
+    }
+    setsockopt(src->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    memset(&addr, 0, sizeof(addr));
+    addr.sll_family = AF_PACKET;
+    addr.sll_protocol = htons(ETH_P_IP);
+    addr.sll_ifindex = (int)if_nametoindex("lo");
+    if (addr.sll_ifindex == 0 || bind(src->fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+        perror("bind lo");
+        source_close(src);
+        return -1;
+    }
+    return 0;
+}
+
+/* Returns 1 with a frame, 0 when none completed within the receive timeout, or -1. */
+static int source_read(VideoSource *src, VideoChunk *chunk) {
+    for (;;) {
+        struct sockaddr_ll from;
+        socklen_t from_len = sizeof(from);
+        ssize_t n;
+
+        if (ak_next_frame(src, chunk)) {
+            return 1;
+        }
+        n = recvfrom(src->fd, src->packet, AK_PACKET_MAX, 0, (struct sockaddr *)&from,
+                     &from_len);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                return 0;
+            }
+            perror("recvfrom");
+            return -1;
+        }
+        if (from.sll_pkttype != PACKET_OUTGOING) {
+            ak_packet(src, src->packet, (size_t)n);
+        }
+    }
+}
+
+#endif /* SOURCE_AK3918 */
+
+static void relay_raw_client(int cfd) {
+    VideoSource source;
+    VideoChunk chunk;
 
     printf("raw client connected\n");
-    if (dump_open(&reader, 1) < 0) {
+    if (source_open(&source) < 0) {
         return;
     }
     while (!client_closed(cfd)) {
-        ssize_t n = dump_read(&reader, buf, sizeof(buf));
+        int ret = source_read(&source, &chunk);
 
-        if (n < 0) {
+        if (ret < 0) {
             break;
         }
-        if (n == 0) {
-            usleep(20000);
-            continue;
-        }
-        if (send_all(cfd, buf, (size_t)n) < 0) {
+        if (ret > 0 && send_all(cfd, chunk.data, chunk.len) < 0) {
             break;
         }
     }
-    dump_close(&reader);
+    source_close(&source);
     printf("raw client disconnected\n");
 }
 
@@ -538,14 +927,16 @@ static ssize_t rtsp_describe(RtspSink *sink, const SmolRTSP_Request *req) {
     static char sdp[] =
         "v=0\r\n"
         "o=- 0 0 IN IP4 0.0.0.0\r\n"
-        "s=LSC Tuya Camera\r\n"
+        "s=LSC Camera\r\n"
         "c=IN IP4 0.0.0.0\r\n"
         "t=0 0\r\n"
         "a=control:*\r\n"
         "m=video 0 RTP/AVP 96\r\n"
         "a=rtpmap:96 H264/90000\r\n"
-        "a=fmtp:96 packetization-mode=1;profile-level-id=640028\r\n"
+        "a=fmtp:96 packetization-mode=1;profile-level-id=" SDP_PROFILE_LEVEL_ID "\r\n"
+#ifndef SOURCE_AK3918
         "a=framerate:15\r\n"
+#endif
         "a=control:trackID=0\r\n";
     SmolRTSP_Writer writer = DYN(SocketWriter, SmolRTSP_Writer, &sink->writer);
     SmolRTSP_Context *ctx = SmolRTSP_Context_new(writer, req->cseq);
@@ -701,6 +1092,12 @@ static int send_h264_nal(RtspSink *sink, uint32_t timestamp,
     }
 
     nal_type = nal[0] & 0x1f;
+    if (!sink->started) {
+        if (nal_type != SMOLRTSP_H264_NAL_UNIT_SPS) {
+            return 0;
+        }
+        sink->started = true;
+    }
     is_au_end = nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_NON_IDR ||
                 nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_IDR;
     nalu = (SmolRTSP_NalUnit){
@@ -729,8 +1126,13 @@ static ssize_t find_start_code(const unsigned char *buf, size_t len, size_t from
     return -1;
 }
 
-static int process_nal_buffer(RtspSink *sink, MotionDetector *motion,
-                              unsigned char *buf, size_t *len, uint32_t *timestamp) {
+/*
+ * Sends every NAL unit in buf that is followed by a start code and keeps the
+ * rest for the next call. A complete frame is sent whole with the timestamp
+ * given; otherwise the timestamp advances one frame period per slice.
+ */
+static int process_nal_buffer(RtspSink *sink, MotionDetector *motion, unsigned char *buf,
+                              size_t *len, uint32_t *timestamp, int complete) {
     for (;;) {
         size_t first_len = 0;
         size_t next_len = 0;
@@ -753,7 +1155,10 @@ static int process_nal_buffer(RtspSink *sink, MotionDetector *motion,
         next = find_start_code(buf, *len, first_len, &next_len);
         (void)next_len;
         if (next < 0) {
-            return 0;
+            if (!complete) {
+                return 0;
+            }
+            next = (ssize_t)*len;
         }
 
         nal_start = first_len;
@@ -771,8 +1176,8 @@ static int process_nal_buffer(RtspSink *sink, MotionDetector *motion,
             if (send_h264_nal(sink, *timestamp, buf + nal_start, nal_len) < 0) {
                 return -1;
             }
-            if (nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_NON_IDR ||
-                nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_IDR) {
+            if (!complete && (nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_NON_IDR ||
+                              nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_IDR)) {
                 *timestamp += RTP_TS_STEP;
             }
         }
@@ -848,10 +1253,10 @@ static int rtsp_stream_control(RtspSink *sink) {
 }
 
 static int stream_rtsp_h264(RtspSink *sink) {
-    unsigned char read_buf[8192];
-    unsigned char nal_buf[NAL_BUFFER_SIZE];
+    static unsigned char nal_buf[NAL_BUFFER_SIZE];
     MotionDetector motion;
-    DumpReader reader;
+    VideoSource source;
+    VideoChunk chunk;
     size_t nal_len = 0;
     int motion_lock_fd = -1;
     int detect_motion = byte_motion_enabled();
@@ -859,27 +1264,31 @@ static int stream_rtsp_h264(RtspSink *sink) {
     time_t next_motion_lock_try = 0;
 
     memset(&motion, 0, sizeof(motion));
-    /* Start live: SPS and PPS precede every IDR, so playback begins at the next one. */
-    if (dump_open(&reader, 1) < 0) {
+    if (source_open(&source) < 0) {
         return -1;
     }
 
     while (!rtsp_stream_control(sink)) {
-        ssize_t n = dump_read(&reader, read_buf, sizeof(read_buf));
+        int ret = source_read(&source, &chunk);
 
-        if (n < 0) {
+        if (ret < 0) {
             break;
         }
-        if (n == 0) {
-            usleep(20000);
+        if (ret == 0) {
             continue;
         }
-        if (nal_len + (size_t)n > sizeof(nal_buf)) {
+        if (nal_len + chunk.len > sizeof(nal_buf)) {
             fprintf(stderr, "NAL parser buffer overflow; resyncing\n");
             nal_len = 0;
+            if (chunk.len > sizeof(nal_buf)) {
+                continue;
+            }
         }
-        memcpy(nal_buf + nal_len, read_buf, (size_t)n);
-        nal_len += (size_t)n;
+        memcpy(nal_buf + nal_len, chunk.data, chunk.len);
+        nal_len += chunk.len;
+        if (chunk.complete) {
+            timestamp = chunk.timestamp;
+        }
         if (detect_motion && motion_lock_fd < 0) {
             time_t now = time(NULL);
             if (now >= next_motion_lock_try) {
@@ -888,12 +1297,12 @@ static int stream_rtsp_h264(RtspSink *sink) {
             }
         }
         if (process_nal_buffer(sink, detect_motion && motion_lock_fd >= 0 ? &motion : NULL,
-                               nal_buf, &nal_len, &timestamp) < 0) {
+                               nal_buf, &nal_len, &timestamp, chunk.complete) < 0) {
             break;
         }
     }
 
-    dump_close(&reader);
+    source_close(&source);
     if (detect_motion && motion_lock_fd >= 0 && motion.active) {
         set_motion_file(0, 0, motion.ema_q8 >> 8);
     }
@@ -1035,8 +1444,13 @@ int main(void) {
         return 1;
     }
 
-    printf("stone smolrtsp relay listening raw=%d rtsp=%d source=%s\n", RAW_PORT,
-           RTSP_PORT, DUMP_PATH);
+#ifdef SOURCE_AK3918
+    printf("rtsp server listening raw=%d rtsp=%d source=lo:%d\n", RAW_PORT, RTSP_PORT,
+           AK_MEDIA_PORT);
+#else
+    printf("rtsp server listening raw=%d rtsp=%d source=%s\n", RAW_PORT, RTSP_PORT,
+           DUMP_PATH);
+#endif
     for (;;) {
         fd_set rfds;
         struct timeval tv;

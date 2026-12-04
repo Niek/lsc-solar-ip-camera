@@ -13,15 +13,12 @@ def main() -> None:
     parser.add_argument("model", choices=("1k", "2k"), help="camera model")
     parser.add_argument("output", type=Path, help="empty output directory (created if needed)")
     parser.add_argument("--no-low-power", action="store_true", help="keep the camera awake")
-    parser.add_argument("--rtsp-zip", type=Path, help="use a local copy of the 2K RTSP release ZIP")
     parser.add_argument("--stone-main", type=Path,
                         help="1K first-time setup: exact stone/main of the firmware installed on the camera")
     parser.add_argument("--local-build", action="store_true",
                         help="use ./tools/compile.sh outputs in build/ instead of assets/camera-tools.zip")
     args = parser.parse_args()
 
-    if args.model == "1k" and args.rtsp_zip is not None:
-        parser.error("--rtsp-zip is for the 2K model")
     if args.model == "2k" and args.stone_main is not None:
         parser.error("--stone-main is for the 1K model")
 
@@ -44,7 +41,7 @@ def main() -> None:
                 payload_1k.write_payload(staging, trigger, low_power=low_power, build_dir=build_dir)
             else:
                 import payload_2k
-                payload_2k.write_payload(staging, args.rtsp_zip, low_power=low_power, build_dir=build_dir)
+                payload_2k.write_payload(staging, low_power=low_power, build_dir=build_dir)
             for entry in staging.iterdir():
                 entry.rename(args.output / entry.name)
     except (OSError, ValueError, BadZipFile) as error:

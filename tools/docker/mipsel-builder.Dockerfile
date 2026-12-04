@@ -6,7 +6,6 @@ RUN dpkg --add-architecture mipsel \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates \
-        cmake \
         file \
         gcc-mipsel-linux-gnu \
         libc6-dev-mipsel-cross \
