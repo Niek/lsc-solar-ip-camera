@@ -1,0 +1,2 @@
+# The native Linux host build helper must retain LF on Windows checkouts.
+/tools/build_rtsp_2k_host.sh text eol=lf
