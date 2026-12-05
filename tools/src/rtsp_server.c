@@ -34,6 +34,9 @@
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
 #include <net/if.h>
+#ifdef __arm__
+#include <sys/syscall.h>
+#endif
 #endif
 
 #include <smolrtsp.h>
@@ -328,9 +331,26 @@ static void set_client_timeouts(int fd) {
 }
 
 static long long monotonic_ms(void) {
+#if defined(SOURCE_AK3918) && defined(__arm__)
+    /* Stock AK3918 Linux 4.4 returns success from clock_gettime64 without
+     * writing a time. Use the working ARM time32 syscall for monotonic time. */
+    struct {
+        int32_t tv_sec;
+        int32_t tv_nsec;
+    } ts;
+
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts) < 0)
+        return -1;
+#else
     struct timespec ts;
 
+#ifdef SOURCE_AK3918
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) < 0)
+        return -1;
+#else
     clock_gettime(CLOCK_MONOTONIC, &ts);
+#endif
+#endif
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
@@ -869,8 +889,14 @@ static void source_report(VideoSource *src, long long now) {
 
 static void source_close(VideoSource *src) {
     if (src->fd >= 0) {
-        if (src->capture_started)
-            source_report(src, monotonic_ms());
+        if (src->capture_started) {
+            long long now = monotonic_ms();
+
+            if (now >= 0)
+                source_report(src, now);
+            else
+                perror("monotonic clock");
+        }
         close(src->fd);
         src->fd = -1;
     }
@@ -932,6 +958,11 @@ static int source_open(VideoSource *src, int channel) {
         return -1;
     }
     src->opened_ms = src->report_ms = monotonic_ms();
+    if (src->opened_ms < 0) {
+        perror("monotonic clock");
+        source_close(src);
+        return -1;
+    }
     src->capture_started = true;
     return 0;
 }
@@ -952,6 +983,10 @@ static int source_read(VideoSource *src, VideoChunk *chunk) {
     n = recvfrom(src->fd, src->packet, AK_PACKET_MAX, 0, (struct sockaddr *)&from, &from_len);
     receive_error = n < 0 ? errno : 0;
     now = monotonic_ms();
+    if (now < 0) {
+        perror("monotonic clock");
+        return -1;
+    }
     if (now - src->report_ms >= AK_REPORT_MS)
         source_report(src, now);
     if (n < 0) {

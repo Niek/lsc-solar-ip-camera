@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the server's 2K reconstruction and Annex B walk with synthetic data."""
+"""Exercise the server's 2K clock handling, reconstruction and Annex B walk."""
 import argparse
 import os
 from pathlib import Path
@@ -19,6 +19,7 @@ def region(start, end):
 
 parts = [
     region("#define AK_MEDIA_PORT", "#else\n/* High profile"),
+    region("static long long monotonic_ms(", "static int lock_fd("),
     region("/* A piece of Annex-B", "#ifndef SOURCE_AK3918\n/*"),
     region("typedef struct {\n    int fd;\n    uint16_t channel;", "static uint16_t be16"),
     region("static int ak_fragment_header_valid(", "static void ak_packet("),
@@ -26,6 +27,8 @@ parts = [
     region("static int process_complete_frame(", "#endif\n\nstatic int discard_interleaved_frame"),
 ]
 pre = r'''
+#define _POSIX_C_SOURCE 200809L
+#include <errno.h>
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -34,6 +37,8 @@ pre = r'''
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
+#include <time.h>
+#define SOURCE_AK3918
 #define RTP_CLOCK 90000U
 #define MAIN_CHANNEL 0
 #define SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_NON_IDR 1
@@ -43,6 +48,17 @@ static const unsigned char *expected_base;
 static size_t expected_size, sent, marked, motion_samples;
 static uint32_t expected_timestamp;
 static const unsigned char expected_types[] = {7, 8, 5, 1};
+static bool clock_fails;
+static int fake_clock_gettime(clockid_t clock, struct timespec *ts) {
+    assert(clock == CLOCK_MONOTONIC);
+    if (clock_fails) {
+        errno = EIO;
+        return -1;
+    }
+    *ts = (struct timespec){2, 345000000};
+    return 0;
+}
+#define clock_gettime fake_clock_gettime
 static void motion_detector_update(MotionDetector *m, size_t n) {
     (void)m;
     assert(n == 2);
@@ -210,9 +226,12 @@ static void test_ipc(void) {
 }
 
 int main(void) {
+    assert(monotonic_ms() == 2345);
+    clock_fails = true;
+    assert(monotonic_ms() == -1 && errno == EIO);
     test_main();
     test_ipc();
-    puts("PASS: media bounds, PTS and sequence wrap, cadence, Annex B marker and motion, "
+    puts("PASS: monotonic clock errors, media bounds, PTS and sequence wrap, cadence, Annex B marker and motion, "
          "secondary offset, fragmented IPC and loss recovery");
 }
 '''
