@@ -545,7 +545,7 @@ static void stop_dump(void) {}
 
 /*
  * The 127.0.0.1:5002 stream is a sequence of fragments:
- *   "hh", u16 message seq, u16 0, u32 message length,
+ *   "hh", u32 message seq, u32 message length,
  *   u16 fragment index (from 1), u16 fragment count, u16 fragment length
  * (little-endian), each followed by its part of the message. A message has a
  * 24-byte media header (u16 type at 4, u16 channel at 6, u32 time in ms at 12)
@@ -560,7 +560,7 @@ typedef struct {
     unsigned char *message;
     size_t message_len;
     uint32_t message_total;
-    uint16_t message_seq;
+    uint32_t message_seq;
     uint16_t next_fragment; /* 0 while waiting for the start of a message */
     int framed;             /* stream_len starts at a fragment header */
     int tcp_synced;
@@ -593,7 +593,7 @@ static int ak_fragment_header_valid(const unsigned char *p) {
     uint16_t count = le16(p + 12);
     uint16_t len = le16(p + 14);
 
-    return p[0] == 'h' && p[1] == 'h' && le16(p + 4) == 0 && total > 0 &&
+    return p[0] == 'h' && p[1] == 'h' && total > 0 &&
            total <= AK_MESSAGE_MAX && count > 0 && count <= AK_FRAGMENT_COUNT_MAX &&
            index >= 1 && index <= count && len > 0 && len <= AK_FRAGMENT_MAX &&
            len <= total;
@@ -606,7 +606,7 @@ static void ak_lose_sync(VideoSource *src) {
 
 /* Adds one fragment; returns 1 when it completes a video frame of the channel read. */
 static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chunk) {
-    uint16_t seq = le16(p + 2);
+    uint32_t seq = le32(p + 2);
     uint32_t total = le32(p + 6);
     uint16_t index = le16(p + 10);
     uint16_t count = le16(p + 12);
@@ -825,28 +825,28 @@ static int source_open(VideoSource *src, int channel) {
 }
 
 /* Returns 1 with a frame, 0 when none completed within the receive timeout, or -1. */
+/* Reads at most one packet, so callers check their client between packets even
+ * while the stream carries no frame of their channel. */
 static int source_read(VideoSource *src, VideoChunk *chunk) {
-    for (;;) {
-        struct sockaddr_ll from;
-        socklen_t from_len = sizeof(from);
-        ssize_t n;
+    struct sockaddr_ll from;
+    socklen_t from_len = sizeof(from);
+    ssize_t n;
 
-        if (ak_next_frame(src, chunk)) {
-            return 1;
-        }
-        n = recvfrom(src->fd, src->packet, AK_PACKET_MAX, 0, (struct sockaddr *)&from,
-                     &from_len);
-        if (n < 0) {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
-                return 0;
-            }
-            perror("recvfrom");
-            return -1;
-        }
-        if (from.sll_pkttype != PACKET_OUTGOING) {
-            ak_packet(src, src->packet, (size_t)n);
-        }
+    if (ak_next_frame(src, chunk)) {
+        return 1;
     }
+    n = recvfrom(src->fd, src->packet, AK_PACKET_MAX, 0, (struct sockaddr *)&from, &from_len);
+    if (n < 0) {
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+            return 0;
+        }
+        perror("recvfrom");
+        return -1;
+    }
+    if (from.sll_pkttype != PACKET_OUTGOING) {
+        ak_packet(src, src->packet, (size_t)n);
+    }
+    return ak_next_frame(src, chunk);
 }
 
 #endif /* SOURCE_AK3918 */
