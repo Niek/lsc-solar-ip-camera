@@ -159,8 +159,24 @@ the Tuya tools' dependencies:
 uv run --no-project --with tuya-mobile==1.2.0 python -m unittest discover -s tests
 ```
 
-Plain `python3 -m unittest discover -s tests` skips the Tuya tool tests. The
-camera startup scripts live in `tools/src/*.sh`; `prepare_sd.py` copies them
+Plain `python3 -m unittest discover -s tests` skips the Tuya tool tests. The 2K synthetic C regression is discovered automatically and skips when no C compiler is available.
+
+For the optional sanitizer run (GCC or Clang with ASan/UBSan):
+
+```sh
+python3 tests/test_rtsp_2k_synthetic.py --sanitize
+```
+
+The linked 2K loopback integration test is separate from unit discovery. On Linux, build the host server from the vendored sources and run it in a fresh network namespace (requires a C compiler, iproute2 and permission to create user/network namespaces):
+
+```sh
+bash tools/build_rtsp_2k_host.sh
+unshare --user --map-root-user --net sh -c 'ip link set lo up && python3 tools/test_rtsp_2k_loopback.py build/host/rtsp_server'
+```
+
+If user namespaces are disabled, use an explicitly authorized isolated Linux test environment instead. Never run this test in the normal network namespace.
+
+The camera startup scripts live in `tools/src/*.sh`; `prepare_sd.py` copies them
 and writes the power setting to `custom/config.sh`.
 
 `tools/src/rtsp_server.c` serves both models. On the 1K it reads the H.264 that

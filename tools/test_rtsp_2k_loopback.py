@@ -4,6 +4,7 @@ import argparse
 from pathlib import Path
 import socket
 import struct
+import sys
 import subprocess
 import time
 
@@ -38,7 +39,14 @@ def send_frame(source, ipc, seq, pts, channel, payload):
 
 
 def packet_socket_open():
-    return len(Path("/proc/net/packet").read_text().splitlines()) > 1
+    # Packet sockets appear before filter installation and bind. Wait for
+    # the IPv4 protocol and the actual loopback interface to be bound.
+    lo = socket.if_nametoindex("lo")
+    for line in Path("/proc/net/packet").read_text().splitlines()[1:]:
+        fields = line.split()
+        if len(fields) >= 5 and fields[3].lower() == "0800" and int(fields[4]) == lo:
+            return True
+    return False
 
 
 def read_exact(reader, size):
@@ -71,7 +79,7 @@ def rtp_unit(read_packet, pts):
     raise AssertionError("missing RTP marker")
 
 
-def test_rtsp(source, transport, channel):
+def exercise_rtsp(source, transport, channel):
     path = "main_ch" if channel == 0 else "sub_ch"
     with (socket.create_connection((LOCAL, 8554), 2) as client,
           client.makefile("rb") as reader,
@@ -123,6 +131,8 @@ def main():
     parser.add_argument("--h264", type=Path, help="optional encoded one-frame Annex B fixture")
     parser.add_argument("--raw-output", type=Path, help="optional output for decoder verification")
     args = parser.parse_args()
+    if not sys.platform.startswith("linux") or set(socket.if_nameindex()) != {(socket.if_nametoindex("lo"), "lo")}:
+        parser.error("run inside an isolated Linux network namespace with only lo")
     raw_payload = args.h264.read_bytes() if args.h264 else PREFIX + SPS + PREFIX + PPS
     with socket.socket() as source:
         source.bind((LOCAL, 5002))
@@ -138,8 +148,8 @@ def main():
                     for line in Path("/proc/net/tcp").read_text().splitlines()[1:]
                 ))
                 with sender:
-                    test_rtsp(sender, "tcp", 0)
-                    test_rtsp(sender, "udp", 1)
+                    exercise_rtsp(sender, "tcp", 0)
+                    exercise_rtsp(sender, "udp", 1)
                     with (socket.create_connection((LOCAL, 8555), 2) as raw,
                           raw.makefile("rb") as reader):
                         await_condition(packet_socket_open)

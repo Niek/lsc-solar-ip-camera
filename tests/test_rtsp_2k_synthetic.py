@@ -6,26 +6,12 @@ from pathlib import Path
 import subprocess
 import tempfile
 
-parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("source", type=Path)
-parser.add_argument("--sanitize", action="store_true")
-args = parser.parse_args()
-source = args.source.read_text()
+import shutil
+import sys
+import unittest
 
+SOURCE = Path(__file__).resolve().parents[1] / "tools/src/rtsp_server.c"
 
-def region(start, end):
-    return source[source.index(start):source.index(end, source.index(start))]
-
-
-parts = [
-    region("#define AK_MEDIA_PORT", "#else\n/* High profile"),
-    region("static long long monotonic_ms(", "static int lock_fd("),
-    region("/* A piece of Annex-B", "#ifndef SOURCE_AK3918\n/*"),
-    region("typedef struct {\n    int fd;\n    uint16_t channel;", "static uint16_t be16"),
-    region("static int ak_fragment_header_valid(", "static void ak_packet("),
-    region("static ssize_t find_start_code(", "/*\n * Sends every NAL"),
-    region("static int process_complete_frame(", "#endif\n\nstatic int discard_interleaved_frame"),
-]
 pre = r'''
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>
@@ -235,12 +221,48 @@ int main(void) {
          "secondary offset, fragmented IPC and loss recovery");
 }
 '''
-flags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-         "-fno-sanitize-recover=all", "-no-pie"] if args.sanitize else ["-O2"]
-with tempfile.TemporaryDirectory() as d:
-    p = Path(d) / "test.c"
-    p.write_text(pre + "\n".join(parts) + main)
-    exe = Path(d) / "test"
-    subprocess.run([os.environ.get("CC", "cc"), "-std=c11", "-Wall", "-Wextra", "-Werror",
-                    *flags, str(p), "-o", str(exe)], check=True)
-    subprocess.run([str(exe)], check=True)
+def run_synthetic(source_path, compiler, sanitize=False):
+    source = source_path.read_text()
+    def region(start, end):
+        return source[source.index(start):source.index(end, source.index(start))]
+
+
+    parts = [
+        region("#define AK_MEDIA_PORT", "#else\n/* High profile"),
+        region("static long long monotonic_ms(", "static int lock_fd("),
+        region("/* A piece of Annex-B", "#ifndef SOURCE_AK3918\n/*"),
+        region("typedef struct {\n    int fd;\n    uint16_t channel;", "static uint16_t be16"),
+        region("static int ak_fragment_header_valid(", "static void ak_packet("),
+        region("static ssize_t find_start_code(", "/*\n * Sends every NAL"),
+        region("static int process_complete_frame(", "#endif\n\nstatic int discard_interleaved_frame"),
+    ]
+    flags = ["-O1", "-g", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
+             "-fno-sanitize-recover=all"] if sanitize else ["-O2"]
+    if sanitize and sys.platform.startswith("linux"):
+        flags.append("-no-pie")
+    with tempfile.TemporaryDirectory() as d:
+        p = Path(d) / "test.c"
+        p.write_text(pre + "\n".join(parts) + main)
+        exe = Path(d) / "test"
+        subprocess.run([compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                        *flags, str(p), "-o", str(exe)], check=True)
+        subprocess.run([str(exe)], check=True)
+
+
+class Rtsp2kSyntheticTests(unittest.TestCase):
+    def test_synthetic(self):
+        compiler = shutil.which(os.environ.get("CC", "cc"))
+        if compiler is None:
+            self.skipTest("C compiler not available")
+        run_synthetic(SOURCE, compiler)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", nargs="?", type=Path, default=SOURCE)
+    parser.add_argument("--sanitize", action="store_true")
+    args = parser.parse_args()
+    compiler = shutil.which(os.environ.get("CC", "cc"))
+    if compiler is None:
+        parser.exit(0, "SKIP: C compiler not available\n")
+    run_synthetic(args.source, compiler, args.sanitize)
