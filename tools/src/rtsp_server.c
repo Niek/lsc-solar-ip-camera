@@ -48,7 +48,11 @@
 #define AK_FRAGMENT_HEADER 16
 #define AK_FRAGMENT_MAX 0x4000
 #define AK_FRAGMENT_COUNT_MAX 128
-#define AK_MEDIA_HEADER 24
+#define AK_MEDIA_HEADER 25
+#define AK_LEGACY_SUB_HEADER 24
+#define AK_REPORT_MS 60000
+/* Treat a pause of more than a second as a discontinuity in cadence stats. */
+#define AK_PTS_GAP_MS 1000
 #define AK_TYPE_VIDEO 0x1000
 #define AK_MESSAGE_MAX (1024 * 1024)
 #define AK_STREAM_BUFFER (128 * 1024)
@@ -548,8 +552,10 @@ static void stop_dump(void) {}
  *   "hh", u32 message seq, u32 message length,
  *   u16 fragment index (from 1), u16 fragment count, u16 fragment length
  * (little-endian), each followed by its part of the message. A message has a
- * 24-byte media header (u16 type at 4, u16 channel at 6, u32 time in ms at 12)
- * and then one Annex-B frame (video) or G.711 audio.
+ * Main video: 25-byte header (type +4, channel +6, encoder sequence +8,
+ * 64-bit PTS ms +12, picture type +20, H.264 length +21), then Annex-B.
+ * The substream layout has not been independently validated; retain its
+ * existing 24-byte offset until physical evidence is available.
  */
 typedef struct {
     int fd;
@@ -561,12 +567,20 @@ typedef struct {
     size_t message_len;
     uint32_t message_total;
     uint32_t message_seq;
+    uint16_t message_count;
     uint16_t next_fragment; /* 0 while waiting for the start of a message */
     int framed;             /* stream_len starts at a fragment header */
     int tcp_synced;
     uint32_t next_tcp_seq;
     uint16_t flow_port;
     long long flow_seen_ms;
+    long long report_ms, opened_ms;
+    bool capture_started;
+    uint64_t frames, malformed, ipc_errors, sequence_gaps, pts_discontinuities;
+    uint64_t tcp_gaps, stream_overflows, packets, drops, stats_errors;
+    uint64_t last_pts, cadence_intervals, cadence_ms;
+    uint32_t last_frame_seq;
+    bool have_frame;
 } VideoSource;
 
 static uint16_t le16(const unsigned char *p) {
@@ -600,8 +614,50 @@ static int ak_fragment_header_valid(const unsigned char *p) {
 }
 
 static void ak_lose_sync(VideoSource *src) {
+    if (src->next_fragment)
+        src->ipc_errors++;
     src->framed = 0;
     src->next_fragment = 0;
+}
+
+static int ak_main_frame(VideoSource *src, const unsigned char *m, uint32_t total,
+                         VideoChunk *chunk) {
+    const unsigned char *data = m + AK_MEDIA_HEADER;
+    size_t len = total - AK_MEDIA_HEADER;
+    size_t prefix = 0;
+    uint32_t frame_seq = le32(m + 8);
+    uint64_t pts = (uint64_t)le32(m + 12) | ((uint64_t)le32(m + 16) << 32);
+
+    if (le32(m + 21) != len)
+        return 0;
+    /* Annex B permits leading zero bytes before the first start code. */
+    while (prefix < len && data[prefix] == 0)
+        prefix++;
+    if (prefix < 2 || prefix + 1 >= len || data[prefix] != 1 ||
+        (data[prefix + 1] & 0x80) || !(data[prefix + 1] & 0x1f))
+        return 0;
+
+    if (src->have_frame) {
+        bool consecutive = frame_seq == src->last_frame_seq + 1U;
+        uint64_t delta = pts - src->last_pts;
+
+        if (!consecutive)
+            src->sequence_gaps++;
+        if (pts <= src->last_pts || delta > AK_PTS_GAP_MS) {
+            src->pts_discontinuities++;
+        } else if (consecutive) {
+            src->cadence_intervals++;
+            src->cadence_ms += delta;
+        }
+    }
+    src->have_frame = true;
+    src->last_frame_seq = frame_seq;
+    src->last_pts = pts;
+    chunk->data = data;
+    chunk->len = len;
+    /* Truncate before multiplying because the RTP clock wraps modulo 2^32. */
+    chunk->timestamp = (uint32_t)pts * (RTP_CLOCK / 1000U);
+    return 1;
 }
 
 /* Adds one fragment; returns 1 when it completes a video frame of the channel read. */
@@ -614,13 +670,18 @@ static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chu
     const unsigned char *m = src->message;
 
     if (index == 1) {
+        if (src->next_fragment)
+            src->ipc_errors++;
         src->message_len = 0;
         src->message_total = total;
         src->message_seq = seq;
+        src->message_count = count;
         src->next_fragment = 1;
     }
     if (index != src->next_fragment || seq != src->message_seq ||
-        total != src->message_total || src->message_len + len > total) {
+        total != src->message_total || count != src->message_count ||
+        src->message_len + len > total) {
+        src->ipc_errors++;
         src->next_fragment = 0;
         return 0;
     }
@@ -631,14 +692,32 @@ static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chu
         return 0;
     }
     src->next_fragment = 0;
-    if (src->message_len != total || total <= AK_MEDIA_HEADER ||
-        le16(m + 4) != AK_TYPE_VIDEO || le16(m + 6) != src->channel) {
+    if (src->message_len != total) {
+        src->ipc_errors++;
         return 0;
     }
-    chunk->data = m + AK_MEDIA_HEADER;
-    chunk->len = total - AK_MEDIA_HEADER;
+    if (total < 8) {
+        src->malformed++;
+        return 0;
+    }
+    if (le16(m + 4) != AK_TYPE_VIDEO || le16(m + 6) != src->channel)
+        return 0;
+    if (total <= (src->channel == MAIN_CHANNEL ? AK_MEDIA_HEADER : AK_LEGACY_SUB_HEADER)) {
+        src->malformed++;
+        return 0;
+    }
+    if (src->channel == MAIN_CHANNEL) {
+        if (!ak_main_frame(src, m, total, chunk)) {
+            src->malformed++;
+            return 0;
+        }
+    } else {
+        chunk->data = m + AK_LEGACY_SUB_HEADER;
+        chunk->len = total - AK_LEGACY_SUB_HEADER;
+        chunk->timestamp = le32(m + 12) * (RTP_CLOCK / 1000U);
+    }
+    src->frames++;
     chunk->complete = 1;
-    chunk->timestamp = le32(m + 12) * (RTP_CLOCK / 1000U);
     return 1;
 }
 
@@ -669,6 +748,7 @@ static int ak_next_frame(VideoSource *src, VideoChunk *chunk) {
             break;
         }
         if (!ak_fragment_header_valid(p)) {
+            src->ipc_errors++;
             ak_lose_sync(src);
             pos++;
             continue;
@@ -687,8 +767,7 @@ static int ak_next_frame(VideoSource *src, VideoChunk *chunk) {
 
 /* Appends a TCP segment from app_media in sequence order; a gap forces a resync. */
 static void ak_tcp_segment(VideoSource *src, uint16_t port, uint32_t seq, int syn,
-                           const unsigned char *data, size_t len) {
-    long long now = monotonic_ms();
+                           const unsigned char *data, size_t len, long long now) {
     int32_t diff;
 
     if (src->tcp_synced && port != src->flow_port) {
@@ -712,6 +791,7 @@ static void ak_tcp_segment(VideoSource *src, uint16_t port, uint32_t seq, int sy
 
     diff = (int32_t)(seq - src->next_tcp_seq);
     if (diff > 0) {
+        src->tcp_gaps++;
         src->stream_len = 0;
         ak_lose_sync(src);
         src->next_tcp_seq = seq;
@@ -727,6 +807,7 @@ static void ak_tcp_segment(VideoSource *src, uint16_t port, uint32_t seq, int sy
         return;
     }
     if (src->stream_len + len > AK_STREAM_BUFFER) {
+        src->stream_overflows++;
         src->stream_len = 0;
         ak_lose_sync(src);
     }
@@ -735,7 +816,7 @@ static void ak_tcp_segment(VideoSource *src, uint16_t port, uint32_t seq, int sy
     src->next_tcp_seq += (uint32_t)len;
 }
 
-static void ak_packet(VideoSource *src, const unsigned char *ip, size_t len) {
+static void ak_packet(VideoSource *src, const unsigned char *ip, size_t len, long long now) {
     const unsigned char *tcp;
     size_t ihl;
     size_t total;
@@ -756,11 +837,40 @@ static void ak_packet(VideoSource *src, const unsigned char *ip, size_t len) {
         return;
     }
     ak_tcp_segment(src, be16(tcp + 2), be32(tcp + 4), (tcp[13] & 0x02) != 0, tcp + doff,
-                   total - ihl - doff);
+                   total - ihl - doff, now);
+}
+
+/* Cumulative, bounded logging; PACKET_STATISTICS resets on read. */
+static void source_report(VideoSource *src, long long now) {
+    struct tpacket_stats stats;
+    socklen_t len = sizeof(stats);
+    if (getsockopt(src->fd, SOL_PACKET, PACKET_STATISTICS, &stats, &len) == 0 &&
+        len >= sizeof(stats)) {
+        src->packets += stats.tp_packets;
+        src->drops += stats.tp_drops;
+    } else {
+        src->stats_errors++;
+    }
+    fprintf(stderr, "2K capture ch=%u elapsed_ms=%lld frames=%llu malformed=%llu "
+            "ipc_errors=%llu seq_gap_events=%llu pts_discontinuities=%llu tcp_gaps=%llu "
+            "stream_overflows=%llu packets=%llu capture_drops=%llu packet_stats_errors=%llu "
+            "last_encoder_seq=%u last_pts_ms=%llu cadence_intervals=%llu cadence_ms=%llu\n",
+            (unsigned)src->channel, now - src->opened_ms,
+            (unsigned long long)src->frames, (unsigned long long)src->malformed,
+            (unsigned long long)src->ipc_errors, (unsigned long long)src->sequence_gaps,
+            (unsigned long long)src->pts_discontinuities,
+            (unsigned long long)src->tcp_gaps, (unsigned long long)src->stream_overflows,
+            (unsigned long long)src->packets, (unsigned long long)src->drops,
+            (unsigned long long)src->stats_errors, (unsigned)src->last_frame_seq,
+            (unsigned long long)src->last_pts, (unsigned long long)src->cadence_intervals,
+            (unsigned long long)src->cadence_ms);
+    src->report_ms = now;
 }
 
 static void source_close(VideoSource *src) {
     if (src->fd >= 0) {
+        if (src->capture_started)
+            source_report(src, monotonic_ms());
         close(src->fd);
         src->fd = -1;
     }
@@ -821,6 +931,8 @@ static int source_open(VideoSource *src, int channel) {
         source_close(src);
         return -1;
     }
+    src->opened_ms = src->report_ms = monotonic_ms();
+    src->capture_started = true;
     return 0;
 }
 
@@ -831,20 +943,27 @@ static int source_read(VideoSource *src, VideoChunk *chunk) {
     struct sockaddr_ll from;
     socklen_t from_len = sizeof(from);
     ssize_t n;
+    int receive_error;
+    long long now;
 
     if (ak_next_frame(src, chunk)) {
         return 1;
     }
     n = recvfrom(src->fd, src->packet, AK_PACKET_MAX, 0, (struct sockaddr *)&from, &from_len);
+    receive_error = n < 0 ? errno : 0;
+    now = monotonic_ms();
+    if (now - src->report_ms >= AK_REPORT_MS)
+        source_report(src, now);
     if (n < 0) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        if (receive_error == EAGAIN || receive_error == EWOULDBLOCK || receive_error == EINTR) {
             return 0;
         }
+        errno = receive_error;
         perror("recvfrom");
         return -1;
     }
     if (from.sll_pkttype != PACKET_OUTGOING) {
-        ak_packet(src, src->packet, (size_t)n);
+        ak_packet(src, src->packet, (size_t)n, now);
     }
     return ak_next_frame(src, chunk);
 }
@@ -1092,9 +1211,15 @@ static ssize_t rtsp_play(RtspSink *sink, const SmolRTSP_Request *req) {
 }
 
 static int send_h264_nal(RtspSink *sink, uint32_t timestamp,
+#ifdef SOURCE_AK3918
+                         const unsigned char *nal, size_t nal_len, bool is_au_end) {
+#else
                          const unsigned char *nal, size_t nal_len) {
+#endif
     uint8_t nal_type;
+#ifndef SOURCE_AK3918
     bool is_au_end;
+#endif
     SmolRTSP_NalUnit nalu;
 
     if (nal_len == 0) {
@@ -1111,8 +1236,10 @@ static int send_h264_nal(RtspSink *sink, uint32_t timestamp,
         }
         sink->started = true;
     }
+#ifndef SOURCE_AK3918
     is_au_end = nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_NON_IDR ||
                 nal_type == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_IDR;
+#endif
     nalu = (SmolRTSP_NalUnit){
         .header = SmolRTSP_NalHeader_H264(SmolRTSP_H264NalHeader_parse(nal[0])),
         .payload = U8Slice99_new((uint8_t *)nal + 1, nal_len - 1),
@@ -1144,6 +1271,7 @@ static ssize_t find_start_code(const unsigned char *buf, size_t len, size_t from
  * rest for the next call. A complete frame is sent whole with the timestamp
  * given; otherwise the timestamp advances one frame period per slice.
  */
+#ifndef SOURCE_AK3918
 static int process_nal_buffer(RtspSink *sink, MotionDetector *motion, unsigned char *buf,
                               size_t *len, uint32_t *timestamp, int complete) {
     for (;;) {
@@ -1199,6 +1327,39 @@ static int process_nal_buffer(RtspSink *sink, MotionDetector *motion, unsigned c
         *len -= (size_t)next;
     }
 }
+
+#else
+/* Complete 2K access units live in the source buffer until the next read.
+ * Walk the bytes directly: no separate NAL buffer, no frame copy or memmove.
+ * Preserve the existing SPS gate; mark only the final nonempty NAL of an AU.
+ */
+static int process_complete_frame(RtspSink *sink, MotionDetector *motion,
+                                  const unsigned char *buf, size_t len,
+                                  uint32_t timestamp) {
+    size_t prefix = 0, pending_len = 0;
+    const unsigned char *pending = NULL;
+    ssize_t first = find_start_code(buf, len, 0, &prefix);
+    while (first >= 0) {
+        size_t start = (size_t)first + prefix;
+        size_t next_prefix = 0;
+        ssize_t next = find_start_code(buf, len, start, &next_prefix);
+        size_t end = next < 0 ? len : (size_t)next;
+        while (end > start && buf[end - 1] == 0)
+            end--;
+        if (end > start) {
+            if (pending && send_h264_nal(sink, timestamp, pending, pending_len, false) < 0)
+                return -1;
+            pending = buf + start;
+            pending_len = end - start;
+            if (motion != NULL && (pending[0] & 0x1f) == SMOLRTSP_H264_NAL_UNIT_CODED_SLICE_NON_IDR)
+                motion_detector_update(motion, pending_len);
+        }
+        first = next;
+        prefix = next_prefix;
+    }
+    return pending ? send_h264_nal(sink, timestamp, pending, pending_len, true) : 0;
+}
+#endif
 
 static int discard_interleaved_frame(int fd) {
     unsigned char header[4];
@@ -1266,15 +1427,21 @@ static int rtsp_stream_control(RtspSink *sink) {
 }
 
 static int stream_rtsp_h264(RtspSink *sink) {
+#ifndef SOURCE_AK3918
     static unsigned char nal_buf[NAL_BUFFER_SIZE];
+#endif
     MotionDetector motion;
     VideoSource source;
     VideoChunk chunk;
+#ifndef SOURCE_AK3918
     size_t nal_len = 0;
+#endif
     int motion_lock_fd = -1;
     /* The byte thresholds are tuned for the main stream. */
     int detect_motion = sink->channel == MAIN_CHANNEL && byte_motion_enabled();
+#ifndef SOURCE_AK3918
     uint32_t timestamp = (uint32_t)time(NULL) * RTP_CLOCK;
+#endif
     time_t next_motion_lock_try = 0;
 
     memset(&motion, 0, sizeof(motion));
@@ -1291,6 +1458,7 @@ static int stream_rtsp_h264(RtspSink *sink) {
         if (ret == 0) {
             continue;
         }
+#ifndef SOURCE_AK3918
         if (nal_len + chunk.len > sizeof(nal_buf)) {
             fprintf(stderr, "NAL parser buffer overflow; resyncing\n");
             nal_len = 0;
@@ -1303,6 +1471,7 @@ static int stream_rtsp_h264(RtspSink *sink) {
         if (chunk.complete) {
             timestamp = chunk.timestamp;
         }
+#endif
         if (detect_motion && motion_lock_fd < 0) {
             time_t now = time(NULL);
             if (now >= next_motion_lock_try) {
@@ -1310,10 +1479,17 @@ static int stream_rtsp_h264(RtspSink *sink) {
                 next_motion_lock_try = now + 1;
             }
         }
+#ifdef SOURCE_AK3918
+        if (process_complete_frame(sink, detect_motion && motion_lock_fd >= 0 ? &motion : NULL,
+                                   chunk.data, chunk.len, chunk.timestamp) < 0) {
+            break;
+        }
+#else
         if (process_nal_buffer(sink, detect_motion && motion_lock_fd >= 0 ? &motion : NULL,
                                nal_buf, &nal_len, &timestamp, chunk.complete) < 0) {
             break;
         }
+#endif
     }
 
     source_close(&source);
