@@ -165,7 +165,11 @@ def main():
                 server.terminate()
                 out, _ = server.communicate(timeout=4)
                 print(out.decode(), end="")
-    assert f"last_encoder_seq=42 last_pts_ms={PTS + 100} cadence_intervals=2 cadence_ms=200" in out.decode()
+    stats = f"last_encoder_seq=42 last_pts_ms={PTS + 100} cadence_intervals=2 cadence_ms=200"
+    reports = [line for line in out.decode().splitlines() if line.startswith("2K capture ")]
+    for channel in (0, 1):
+        assert any(line.startswith(f"2K capture ch={channel} ") and stats in line
+                   for line in reports), (channel, reports)
     print("PASS: real TCP/UDP RTP, SPS gate, FU-A marker, timestamp wrap, raw and client cleanup")
 
 

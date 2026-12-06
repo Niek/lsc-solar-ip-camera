@@ -9,7 +9,7 @@
  *   (main) or dump1.bs (sub) while that file exists.
  * - 2K (Anyka AK3918, -DSOURCE_AK3918): app_media streams media to app_boot
  *   over TCP 127.0.0.1:5002; each client process captures that loopback
- *   traffic passively and rebuilds the main channel's frames.
+ *   traffic passively and rebuilds the requested channel's frames.
  */
 #include <arpa/inet.h>
 #include <errno.h>
@@ -609,11 +609,10 @@ static void stop_dump(void) {}
  * The 127.0.0.1:5002 stream is a sequence of fragments:
  *   "hh", u32 message seq, u32 message length,
  *   u16 fragment index (from 1), u16 fragment count, u16 fragment length
- * (little-endian), each followed by its part of the message. A message has a
- * Main video: 25-byte header (type +4, channel +6, encoder sequence +8,
- * 64-bit PTS ms +12, picture type +20, H.264 length +21), then Annex-B.
- * The substream layout has not been independently validated; retain its
- * existing 24-byte offset until physical evidence is available.
+ * (little-endian), each followed by its part of the message. A video message
+ * on either channel has a 25-byte header (type +4, channel +6, encoder
+ * sequence +8, 64-bit PTS ms +12, picture type +20, H.264 length +21), then
+ * Annex-B.
  */
 typedef struct {
     int fd;
@@ -679,7 +678,7 @@ static void ak_lose_sync(VideoSource *src) {
 }
 
 static int ak_media_frame(VideoSource *src, const unsigned char *m, uint32_t total,
-                         VideoChunk *chunk) {
+                          VideoChunk *chunk) {
     const unsigned char *data = m + AK_MEDIA_HEADER;
     size_t len = total - AK_MEDIA_HEADER;
     size_t prefix = 0;

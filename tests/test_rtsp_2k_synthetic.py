@@ -157,7 +157,6 @@ static void test_channel(unsigned channel) {
     assert(feed_frame(&src, &chunk, record, 53, sizeof(record)) == 0);
     assert(src.malformed == AK_MEDIA_HEADER + 3 && src.frames == 6);
     assert(src.last_frame_seq == 5 && src.last_pts == pts + 2000);
-
 }
 
 static void test_ipc(void) {
