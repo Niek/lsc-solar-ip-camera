@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -33,6 +34,7 @@
 #include <linux/filter.h>
 #include <linux/if_ether.h>
 #include <linux/if_packet.h>
+#include <linux/sockios.h>
 #include <net/if.h>
 #ifdef __arm__
 #include <sys/syscall.h>
@@ -60,7 +62,12 @@
 #define AK_MESSAGE_MAX (1024 * 1024)
 #define AK_STREAM_BUFFER (128 * 1024)
 #define AK_PACKET_MAX 65600
-#define AK_SOCKET_BUFFER (4 * 1024 * 1024)
+/*
+ * Capture buffer per client. The kernel doubles it and charges every client
+ * for each packet on lo:5002, so a client stuck in send() pins this much
+ * memory; 4 MiB each ran the 30 MB camera out of memory in a Wi-Fi stall.
+ */
+#define AK_SOCKET_BUFFER (128 * 1024)
 /* Follow another consumer's connection only after the current one goes quiet. */
 #define AK_FLOW_IDLE_MS 2000
 #else
@@ -96,6 +103,8 @@
 #define MOTION_ABS_DELTA_BYTES 8000U
 #define LISTEN_BACKLOG 8
 #define CLIENT_IO_TIMEOUT_SECONDS 5
+/* Fixed (doubled by the kernel), so autotuning cannot grow it on a slow link. */
+#define CLIENT_SEND_BUFFER (64 * 1024)
 
 typedef struct {
     int fd;
@@ -328,6 +337,36 @@ static void set_client_timeouts(int fd) {
     tv.tv_usec = 0;
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+/* The 2K has about 1.5 MB free; cap what a stalled client can queue. */
+static void set_client_buffers(int fd) {
+#ifdef SOURCE_AK3918
+    int size = CLIENT_SEND_BUFFER;
+
+    setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
+#else
+    (void)fd;
+#endif
+}
+
+/*
+ * A socket closed with unsent data lives on as an orphan, holding its send
+ * queue until TCP gives up (minutes when the link is stalled). Reset it
+ * instead; a client that still had data queued is gone anyway.
+ */
+static void close_client(int fd) {
+#ifdef SIOCOUTQNSD
+    int unsent = 0;
+
+    if (ioctl(fd, SIOCOUTQNSD, &unsent) == 0 && unsent > 0) {
+        struct linger reset = {1, 0};
+
+        fprintf(stderr, "resetting client with %d unsent bytes\n", unsent);
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &reset, sizeof(reset));
+    }
+#endif
+    close(fd);
 }
 
 static long long monotonic_ms(void) {
@@ -1630,6 +1669,7 @@ static void accept_client(int sfd, int other_sfd, int raw) {
         return;
     }
     set_client_timeouts(cfd);
+    set_client_buffers(cfd);
     pid = fork();
     if (pid < 0) {
         perror("fork");
@@ -1644,7 +1684,7 @@ static void accept_client(int sfd, int other_sfd, int raw) {
         } else {
             handle_rtsp_client(cfd, &peer);
         }
-        close(cfd);
+        close_client(cfd);
         _exit(0);
     }
     active_clients++;
