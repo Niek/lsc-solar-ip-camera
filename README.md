@@ -114,7 +114,12 @@ prepare and install an update without `--no-low-power`.
 - **2K** finds the sleep branches in the running `app_boot` and checks the stock
   instructions before changing them in RAM. The hook records the result in
   `logs/keep-awake.log`. The supported layout passed a fresh wake and streamed
-  over RTSP with the Tuya preview closed.
+  over RTSP with the Tuya preview closed. In this mode the 2K also pings its
+  router and reboots when the router stops answering for a minute, which it
+  logs to `logs/ak3918.log`. The 2K's Wi-Fi chip can
+  stop getting traffic through while it stays connected to the access point,
+  and only a fresh association clears that. Turning off Wi-Fi 6 (802.11ax) for
+  2.4 GHz on the router avoids the problem.
 
 ### Return to stock
 
