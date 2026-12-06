@@ -34,7 +34,7 @@ def send_record(source, ipc, record):
 
 def send_frame(source, ipc, seq, pts, channel, payload):
     header = struct.pack("<IHHIQB", 0, 0x1000, channel, seq, pts, 1)
-    header += struct.pack("<I", len(payload)) if channel == 0 else bytes(3)
+    header += struct.pack("<I", len(payload))
     send_record(source, ipc, header + payload)
 
 
