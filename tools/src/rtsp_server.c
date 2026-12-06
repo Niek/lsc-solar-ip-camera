@@ -52,7 +52,6 @@
 #define AK_FRAGMENT_MAX 0x4000
 #define AK_FRAGMENT_COUNT_MAX 128
 #define AK_MEDIA_HEADER 25
-#define AK_LEGACY_SUB_HEADER 24
 #define AK_REPORT_MS 60000
 /* Treat a pause of more than a second as a discontinuity in cadence stats. */
 #define AK_PTS_GAP_MS 1000
@@ -640,7 +639,7 @@ static void ak_lose_sync(VideoSource *src) {
     src->next_fragment = 0;
 }
 
-static int ak_main_frame(VideoSource *src, const unsigned char *m, uint32_t total,
+static int ak_media_frame(VideoSource *src, const unsigned char *m, uint32_t total,
                          VideoChunk *chunk) {
     const unsigned char *data = m + AK_MEDIA_HEADER;
     size_t len = total - AK_MEDIA_HEADER;
@@ -722,19 +721,13 @@ static int ak_fragment(VideoSource *src, const unsigned char *p, VideoChunk *chu
     }
     if (le16(m + 4) != AK_TYPE_VIDEO || le16(m + 6) != src->channel)
         return 0;
-    if (total <= (src->channel == MAIN_CHANNEL ? AK_MEDIA_HEADER : AK_LEGACY_SUB_HEADER)) {
+    if (total <= AK_MEDIA_HEADER) {
         src->malformed++;
         return 0;
     }
-    if (src->channel == MAIN_CHANNEL) {
-        if (!ak_main_frame(src, m, total, chunk)) {
-            src->malformed++;
-            return 0;
-        }
-    } else {
-        chunk->data = m + AK_LEGACY_SUB_HEADER;
-        chunk->len = total - AK_LEGACY_SUB_HEADER;
-        chunk->timestamp = le32(m + 12) * (RTP_CLOCK / 1000U);
+    if (!ak_media_frame(src, m, total, chunk)) {
+        src->malformed++;
+        return 0;
     }
     src->frames++;
     chunk->complete = 1;
