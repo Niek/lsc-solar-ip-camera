@@ -95,13 +95,9 @@ static void frame(unsigned char *record, uint32_t seq, uint64_t pts, unsigned ch
     put32(record + 8, seq);
     put32(record + 12, (uint32_t)pts);
     put32(record + 16, pts >> 32);
-    if (channel == MAIN_CHANNEL) {
-        record[20] = 1;
-        put32(record + 21, sizeof(payload));
-        memcpy(record + AK_MEDIA_HEADER, payload, sizeof(payload));
-    } else {
-        memcpy(record + AK_LEGACY_SUB_HEADER, payload, sizeof(payload));
-    }
+    record[20] = 1;
+    put32(record + 21, sizeof(payload));
+    memcpy(record + AK_MEDIA_HEADER, payload, sizeof(payload));
 }
 
 static int feed_frame(VideoSource *src, VideoChunk *chunk, const unsigned char *record,
@@ -111,40 +107,41 @@ static int feed_frame(VideoSource *src, VideoChunk *chunk, const unsigned char *
     return ak_fragment(src, bytes, chunk);
 }
 
-static void test_main(void) {
+static void test_channel(unsigned channel) {
     const uint64_t pts = (UINT64_C(1) << 40) + UINT32_MAX / 90;
     unsigned char storage[128], record[AK_MEDIA_HEADER + sizeof(payload)] = {0};
-    VideoSource src = {.message = storage, .channel = MAIN_CHANNEL};
+    VideoSource src = {.message = storage, .channel = channel};
     VideoChunk chunk = {0};
     RtspSink sink = {0};
     MotionDetector motion = {0};
     uint32_t before;
 
-    frame(record, UINT32_MAX, pts, MAIN_CHANNEL);
+    frame(record, UINT32_MAX, pts, channel);
     assert(feed_frame(&src, &chunk, record, 42, sizeof(record)) == 1);
     assert(chunk.len == sizeof(payload) && chunk.data == storage + AK_MEDIA_HEADER);
     assert(src.last_frame_seq == UINT32_MAX && src.last_pts == pts);
     before = chunk.timestamp;
+    sent = marked = motion_samples = 0;
     expected_base = chunk.data;
     expected_size = chunk.len;
     expected_timestamp = chunk.timestamp;
     assert(process_complete_frame(&sink, &motion, chunk.data, chunk.len, chunk.timestamp) == 0);
     assert(sent == 4 && marked == 1 && motion_samples == 1);
 
-    frame(record, 0, pts + 100, MAIN_CHANNEL);
+    frame(record, 0, pts + 100, channel);
     assert(feed_frame(&src, &chunk, record, 45, sizeof(record)) == 1);
     assert(chunk.timestamp < before && chunk.timestamp - before == 9000);
     assert(src.last_frame_seq == 0 && src.sequence_gaps == 0);
     assert(src.cadence_intervals == 1 && src.cadence_ms == 100);
 
-    frame(record, 2, pts + 300, MAIN_CHANNEL);
+    frame(record, 2, pts + 300, channel);
     assert(feed_frame(&src, &chunk, record, 46, sizeof(record)) == 1);
     assert(src.sequence_gaps == 1 && src.cadence_intervals == 1);
-    frame(record, 3, pts + 250, MAIN_CHANNEL);
+    frame(record, 3, pts + 250, channel);
     assert(feed_frame(&src, &chunk, record, 47, sizeof(record)) == 1);
-    frame(record, 4, pts + 250, MAIN_CHANNEL);
+    frame(record, 4, pts + 250, channel);
     assert(feed_frame(&src, &chunk, record, 48, sizeof(record)) == 1);
-    frame(record, 5, pts + 2000, MAIN_CHANNEL);
+    frame(record, 5, pts + 2000, channel);
     assert(feed_frame(&src, &chunk, record, 49, sizeof(record)) == 1);
     assert(src.pts_discontinuities == 3 && src.cadence_intervals == 1);
 
@@ -161,11 +158,6 @@ static void test_main(void) {
     assert(src.malformed == AK_MEDIA_HEADER + 3 && src.frames == 6);
     assert(src.last_frame_seq == 5 && src.last_pts == pts + 2000);
 
-    src = (VideoSource){.message = storage, .channel = 1};
-    frame(record, 3, pts, 1);
-    assert(feed_frame(&src, &chunk, record, 54, sizeof(record) - 1) == 1);
-    assert(chunk.data == storage + AK_LEGACY_SUB_HEADER && chunk.len == sizeof(payload));
-    assert(chunk.timestamp == (uint32_t)pts * 90U && !src.have_frame);
 }
 
 static void test_ipc(void) {
@@ -215,10 +207,11 @@ int main(void) {
     assert(monotonic_ms() == 2345);
     clock_fails = true;
     assert(monotonic_ms() == -1 && errno == EIO);
-    test_main();
+    test_channel(MAIN_CHANNEL);
+    test_channel(1);
     test_ipc();
     puts("PASS: monotonic clock errors, media bounds, PTS and sequence wrap, cadence, Annex B marker and motion, "
-         "secondary offset, fragmented IPC and loss recovery");
+         "both channel headers, fragmented IPC and loss recovery");
 }
 '''
 def run_synthetic(source_path, compiler, sanitize=False):
