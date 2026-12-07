@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
@@ -34,6 +35,10 @@
 #define IMPDBG "/usr/bin/impdbg"
 /* impdbg --save_pic faults on longer SD-card paths; keep this tmpfs path short. */
 #define SNAPSHOT_FORMAT "/tmp/onvif.%ld.raw"
+/* Touched after each PullMessages response, so the camera knows a recorder has
+ * seen the current event state. */
+#define PULLED_MARKER "/tmp/onvif_events_pulled"
+#define PULLED_STATE "Name=\"State\" Value=\"true\""
 
 static int write_all(int fd, const void *buf, size_t len) {
     const char *p = (const char *)buf;
@@ -185,6 +190,72 @@ static int extract_service(const char *path, char *service, size_t service_len) 
     return valid_service(service) ? 0 : -1;
 }
 
+#ifdef SOURCE_AK3918
+/*
+ * app_media takes the same commands over UDP 127.0.0.1:5002 as over the TCP
+ * link that app_boot holds (a second TCP client would replace app_boot's).
+ * Message 0x1000/0x0006 with a file path at offset 16 writes a 640x360 JPEG
+ * from the sub stream to that path in one write().
+ */
+static int refresh_snapshot(const char *snapshot_file) {
+    unsigned char packet[16 + 0x90];
+    size_t path_len = strlen(snapshot_file);
+    struct sockaddr_in media;
+    int attempt;
+    int fd;
+
+    /* app_media copies the path into a 128-byte field and writes 4 bytes into
+     * a strlen + 1 allocation, so the path must be 3 to 127 bytes long. */
+    if (path_len < 3 || path_len >= 0x80) {
+        return -1;
+    }
+    unlink(snapshot_file);
+    memset(packet, 0, sizeof(packet));
+    packet[0] = 'h';                /* fragment: "hh", seq, length, index 1 of 1 */
+    packet[1] = 'h';
+    packet[6] = 0x90;
+    packet[10] = 1;
+    packet[12] = 1;
+    packet[14] = 0x90;
+    packet[16 + 5] = 0x10;          /* message type 0x1000, sub-type 0x0006 */
+    packet[16 + 6] = 0x06;
+    memcpy(packet + 16 + 0x10, snapshot_file, path_len + 1);
+
+    memset(&media, 0, sizeof(media));
+    media.sin_family = AF_INET;
+    media.sin_port = htons(5002);
+    media.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        return -1;
+    }
+    if (sendto(fd, packet, sizeof(packet), 0, (struct sockaddr *)&media, sizeof(media)) !=
+        (ssize_t)sizeof(packet)) {
+        close(fd);
+        return -1;
+    }
+    close(fd);
+
+    /* The file appears empty at open(); it is complete once it ends in EOI. */
+    for (attempt = 0; attempt < 60; attempt++) {
+        unsigned char end[2];
+        struct stat st;
+
+        usleep(50000);
+        fd = open(snapshot_file, O_RDONLY);
+        if (fd < 0) {
+            continue;
+        }
+        if (fstat(fd, &st) == 0 && st.st_size >= 4 &&
+            pread(fd, end, sizeof(end), st.st_size - 2) == 2 && end[0] == 0xff && end[1] == 0xd9) {
+            close(fd);
+            return 0;
+        }
+        close(fd);
+    }
+    return -1;
+}
+#else
 static int refresh_snapshot(const char *snapshot_file) {
     pid_t pid;
     int status;
@@ -215,6 +286,7 @@ static int refresh_snapshot(const char *snapshot_file) {
     waitpid(pid, &status, 0);
     return -1;
 }
+#endif
 
 static void send_snapshot(int client_fd) {
     int fd;
@@ -315,17 +387,18 @@ static int read_cgi_output(int fd, char **out, size_t *out_len) {
     return total == MAX_CGI_OUTPUT ? -1 : 0;
 }
 
-static void send_cgi_response(int client_fd, char *cgi, size_t cgi_len) {
+static int send_cgi_response(int client_fd, char *cgi, size_t cgi_len) {
     const char *status = "200 OK";
     size_t header_len = 0;
     char *headers;
     char *filtered;
     size_t filtered_len = 0;
     char *line;
+    int ok;
 
     if (find_header_end(cgi, cgi_len, &header_len) == NULL) {
         send_response(client_fd, "502 Bad Gateway", "text/plain", "CGI returned malformed output\n");
-        return;
+        return -1;
     }
 
     headers = (char *)malloc(header_len + 1);
@@ -334,7 +407,7 @@ static void send_cgi_response(int client_fd, char *cgi, size_t cgi_len) {
         free(headers);
         free(filtered);
         send_response(client_fd, "500 Internal Server Error", "text/plain", "out of memory\n");
-        return;
+        return -1;
     }
     memcpy(headers, cgi, header_len);
     headers[header_len] = '\0';
@@ -380,13 +453,14 @@ static void send_cgi_response(int client_fd, char *cgi, size_t cgi_len) {
         line = next + 1;
     }
 
-    dprintf(client_fd, "HTTP/1.1 %s\r\n", status);
-    write_all(client_fd, filtered, filtered_len);
-    write_all(client_fd, "\r\n", 2);
-    write_all(client_fd, cgi + header_len, cgi_len - header_len);
+    ok = dprintf(client_fd, "HTTP/1.1 %s\r\n", status) > 0 &&
+         write_all(client_fd, filtered, filtered_len) == 0 &&
+         write_all(client_fd, "\r\n", 2) == 0 &&
+         write_all(client_fd, cgi + header_len, cgi_len - header_len) == 0;
 
     free(headers);
     free(filtered);
+    return ok ? 0 : -1;
 }
 
 static void run_cgi(int client_fd, const char *path, const char *service, const char *body,
@@ -439,7 +513,17 @@ static void run_cgi(int client_fd, const char *path, const char *service, const 
     close(in_pipe[1]);
 
     if (read_cgi_output(out_pipe[0], &cgi, &cgi_len) == 0 && cgi_len > 0) {
-        send_cgi_response(client_fd, cgi, cgi_len);
+        /* Mark that a client has received an active motion event, so a
+         * motion-sensor wake can end once the NVR has seen it. */
+        if (send_cgi_response(client_fd, cgi, cgi_len) == 0 &&
+            strcmp(service, "events_service") == 0 &&
+            memmem(cgi, cgi_len, "PullMessagesResponse", strlen("PullMessagesResponse")) != NULL &&
+            memmem(cgi, cgi_len, PULLED_STATE, strlen(PULLED_STATE)) != NULL) {
+            int fd = open(PULLED_MARKER, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+            if (fd >= 0) {
+                close(fd);
+            }
+        }
     } else {
         send_response(client_fd, "502 Bad Gateway", "text/plain", "CGI failed\n");
     }

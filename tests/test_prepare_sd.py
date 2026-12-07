@@ -1,6 +1,7 @@
 """Offline checks for the 1K first-time SD setup; uses a synthetic stone/main."""
 import contextlib
 import io
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -78,12 +79,14 @@ class PrepareSdTests(unittest.TestCase):
             self.assertFalse((Path(directory) / "card/tuya.dat").exists())
 
     def test_power_policy_is_written_to_config(self):
+        cases = (("1k", [], "STONE_LOW_POWER=1"),
+                 ("1k", ["--no-low-power"], "STONE_LOW_POWER=0"),
+                 ("2k", [], "KEEP_AWAKE=0"),
+                 ("2k", [], "WAKE_SECONDS=30"),
+                 ("2k", ["--no-low-power"], "KEEP_AWAKE=1"))
         with tempfile.TemporaryDirectory() as directory:
-            for model, flag, expected in (("1k", [], "STONE_LOW_POWER=1"),
-                                          ("1k", ["--no-low-power"], "STONE_LOW_POWER=0"),
-                                          ("2k", [], "KEEP_AWAKE=0"),
-                                          ("2k", ["--no-low-power"], "KEEP_AWAKE=1")):
-                card = Path(directory) / f"{model}{len(flag)}"
+            for index, (model, flag, expected) in enumerate(cases):
+                card = Path(directory) / str(index)
                 self.prepare(model, *flag, card)
                 self.assertIn(expected + "\n", (card / "custom/config.sh").read_text())
 
@@ -103,7 +106,32 @@ class PrepareSdTests(unittest.TestCase):
                 config = (card / "custom/onvif/onvif_simple_server.conf").read_text()
                 self.assertIn("name=Profile_0\nwidth=", config)
                 self.assertIn("url=rtsp://%s:8554/main_ch\n", config)
+                self.assertIn("snapurl=http://%s:8899/snapshot.jpg\n", config)
                 self.assertEqual("sub_ch" in config, model == "2k")
+
+    def test_both_models_raise_onvif_motion_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for model in ("1k", "2k"):
+                card = Path(directory) / model
+                self.prepare(model, card)
+                config = (card / "custom/onvif/onvif_simple_server.conf").read_text()
+                self.assertIn("topic=tns1:VideoSource/MotionAlarm\n", config)
+                self.assertIn("input_file=/tmp/onvif_notify_server/motion_alarm\n", config)
+                self.assertTrue((card / "custom/onvif/notify_files/Notify.xml").is_file())
+                self.assertTrue((card / "custom/bin/onvif_notify_server").is_file())
+            hook = (Path(directory) / "2k/test_shell/lsc.sh").read_text()
+            self.assertIn("start_onvif iot0 LSC%20Solar%202K motion\n", hook)
+            self.assertIn('"$BIN/ak3918_motion"', hook)
+
+    def test_2k_hook_defines_the_functions_it_starts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            card = Path(directory)
+            self.prepare("2k", card)
+            hook = (card / "test_shell/lsc.sh").read_text()
+            defined = set(re.findall(r"^(\w+)\(\) \{", hook, re.M))
+            started = set(re.findall(r"^\s*(\w+) .*</dev/null.*&$", hook, re.M))
+            self.assertEqual(started, {"wifi_watchdog", "hold_wake"})
+            self.assertLessEqual(started, defined)
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
     def test_camera_scripts_pass_shellcheck(self):

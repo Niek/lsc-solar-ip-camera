@@ -12,7 +12,8 @@ start_onvif() {
     fi
 
     if [ "${3:-}" = motion ]; then
-        mkdir -p /tmp/onvif_notify_server
+        # Subscriptions live in POSIX shared memory; the 2K has no /dev/shm.
+        mkdir -p /dev/shm /tmp/onvif_notify_server
         rm -f /tmp/onvif_notify_server/motion_alarm
         "$onvif_bin/onvif_notify_server" -c "$onvif_config" \
             -t "$onvif_root/notify_files" -p /tmp/onvif_notify_server.pid -f \

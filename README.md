@@ -8,7 +8,7 @@ stock Wi-Fi, recording and Tuya operation.
 | Box | <a href="assets/camera-1k.png"><img src="assets/camera-1k.png" alt="LSC Smart Solar IP Camera 1K box" width="120"></a> | <a href="assets/camera-2k.png"><img src="assets/camera-2k.png" alt="LSC Smart Solar IP Camera 2K box" width="120"></a> |
 | Board | Ingenic T23, MIPS | Anyka AK3918AV130, ARM |
 | RTSP | `rtsp://CAMERA_IP:8554/main_ch` (1920×1080) | `rtsp://CAMERA_IP:8554/main_ch` (2304×1296), `/sub_ch` (640×360) |
-| ONVIF | Discovery, video, snapshots and motion | Discovery and main and sub video profiles |
+| ONVIF | Discovery, video, snapshots and motion | Discovery, main and sub video profiles, snapshots and motion |
 | Shell | SSH on `22`, root without password | SSH on `22`, root without password |
 | First boot from stock | SD card with firmware-specific setup files | SD card using the stock SD startup hook |
 | Toolkit updates | SD card or SCP | SD card or SCP |
@@ -21,6 +21,23 @@ main stream, so older 2K setups using `/live` keep working. The 2K's
 sub-stream has much smaller frames, which arrive sooner over weak Wi-Fi. The 1K
 firmware has a 640×360 encoder too, and `/sub_ch` reads it, but that path is not
 yet tested on a camera or listed in ONVIF.
+
+Both models raise the ONVIF `tns1:VideoSource/MotionAlarm` event. The 2K uses
+the camera's own motion and person detection: each detection holds the event
+for 10 seconds, and `logs/motion.log` on the card records when it starts and
+ends. In the default power mode the 2K stays awake for 30 seconds after each
+wake, and longer while the motion event is on, up to 10 minutes after it
+started. When the motion sensor woke it, the event starts at boot and stays on
+until a recorder has pulled it over ONVIF and 10 seconds more, for up to 90
+seconds. UniFi Protect only subscribes to a camera's events about once a
+minute, so a motion wake usually lasts 30 to 90 seconds. Change
+`WAKE_SECONDS` in `custom/config.sh` to set the shortest wake, or set it to 0
+to leave sleep to the stock app.
+`logs/ak3918.log` records when each wake starts and ends.
+
+The 2K's ONVIF snapshot (`/snapshot.jpg` on port 8899) is a 640×360 JPEG that
+the camera's own media process encodes from the sub-stream. UniFi Protect uses
+it for event thumbnails.
 
 ## Install or update the toolkit
 
