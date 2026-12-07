@@ -30,8 +30,9 @@ wake, and longer while the motion event is on, up to 10 minutes after it
 started. When the motion sensor woke it, the event starts at boot and stays on
 until a recorder has pulled it over ONVIF and 10 seconds more, for up to 90
 seconds. UniFi Protect only subscribes to a camera's events about once a
-minute, so a motion wake usually lasts 30 to 90 seconds. Change `WAKE_SECONDS` in `custom/config.sh` to
-set the shortest wake, or set it to 0 to leave sleep to the stock app.
+minute, so a motion wake usually lasts 30 to 90 seconds. Change
+`WAKE_SECONDS` in `custom/config.sh` to set the shortest wake, or set it to 0
+to leave sleep to the stock app.
 `logs/ak3918.log` records when each wake starts and ends.
 
 The 2K's ONVIF snapshot (`/snapshot.jpg` on port 8899) is a 640×360 JPEG that
