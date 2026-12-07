@@ -29,7 +29,8 @@ for name in slice99 metalang99 datatype99 interface99; do
   tar -xzf "vendor/sources/$name.tar.gz" --strip-components=1 -C "$sources/$name"
 done
 (cd "$onvif_source" && GIT_CEILING_DIRECTORIES="$ROOT/build/$ARCH" \
-  git apply "$ROOT/tools/patches/onvif_simple_server-no-json-zlib.patch")
+  git apply "$ROOT/tools/patches/onvif_simple_server-no-json-zlib.patch" \
+            "$ROOT/tools/patches/onvif_simple_server-initial-event-state.patch")
 (cd "$dropbear_source" && GIT_CEILING_DIRECTORIES="$ROOT/build/$ARCH" \
   git apply "$ROOT/tools/patches/dropbear-login-without-pty.patch" \
             "$ROOT/tools/patches/dropbear-camera-account.patch")
@@ -46,6 +47,7 @@ if [ "$MODEL" = 1k ]; then
   abi='-mips32r2 -mabi=32'
   sd=/tmp/mnt/sdcard
   source_flags=
+  time_fix=
   for helper in aic_filter patch_stone_main; do
     "$cc" $abi -static -Os -s -Wall -Wextra -Werror -o "$bindir/$helper" "tools/src/$helper.c"
   done
@@ -54,8 +56,10 @@ else
   abi='-march=armv5te -mfloat-abi=soft'
   sd=/tmp/sdcard
   source_flags=-DSOURCE_AK3918
-  "$cc" $abi -static -Os -s -Wall -Wextra -Werror \
-    -o "$bindir/ak3918_keep_awake" tools/src/ak3918_keep_awake.c
+  time_fix="-Wl,--wrap=time $PWD/tools/src/ak3918_time.c"
+  for helper in ak3918_keep_awake ak3918_motion; do
+    "$cc" $abi -static -Os -s -Wall -Wextra -Werror -o "$bindir/$helper" "tools/src/$helper.c" $time_fix
+  done
 fi
 
 # smolrtsp with only H.264, built from its sources like its CMake project does.
@@ -72,9 +76,9 @@ for src in $(cd "$smol" && find src -name '*.c' ! -name 'av1*' ! -name 'jpeg*' \
   smol_objects="$smol_objects $obj"
 done
 "$cc" $abi -static -s -Wall -Wextra -Werror -Wl,--gc-sections $smol_flags $source_flags \
-  -o "$bindir/rtsp_server" tools/src/rtsp_server.c $smol_objects
+  -o "$bindir/rtsp_server" tools/src/rtsp_server.c $smol_objects $time_fix
 
-"$cc" $abi -static -Os -s -Wall -Wextra -Werror "-DCAMERA_SD_ROOT=\"$sd\"" \
+"$cc" $abi -static -Os -s -Wall -Wextra -Werror "-DCAMERA_SD_ROOT=\"$sd\"" $source_flags \
   -o "$bindir/onvif_cgi_httpd" tools/src/onvif_cgi_httpd.c
 (
   cd "$SOURCE_ROOT/dropbear"
@@ -95,16 +99,14 @@ OPTIONS
 )
 cd "$SOURCE_ROOT/onvif_simple_server"
 shared='-Os -ffunction-sections -fdata-sections -DHAVE_MBEDTLS -DLSC_ONVIF_NO_JSON -I. -Iezxml'
-link='-static -s -Wl,--gc-sections'
+link="-static -s -Wl,--gc-sections $time_fix"
 xml='ezxml_wrapper.c ezxml/ezxml.c'
 "$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/onvif_simple_server" \
   onvif_simple_server.c device_service.c media_service.c media2_service.c ptz_service.c \
   events_service.c deviceio_service.c fault.c conf.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
 "$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/wsd_simple_server" \
   wsd_simple_server.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
-if [ "$MODEL" = 1k ]; then
-  "$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/onvif_notify_server" \
-    onvif_notify_server.c conf.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
-fi
+"$cc" $abi $shared $link "-DCAMERA_SD_ROOT=\"$sd\"" -o "$bindir/onvif_notify_server" \
+  onvif_notify_server.c conf.c utils.c log.c $xml -lmbedcrypto -lpthread -lrt
 file "$bindir"/*
 BUILD

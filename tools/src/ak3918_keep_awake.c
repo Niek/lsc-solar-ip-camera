@@ -1,4 +1,5 @@
-/* Keep the stock Anyka media pipeline awake for the current boot. */
+/* Keep the stock Anyka media pipeline awake for the current boot, or with
+ * --release hand sleep back to the stock monitor. */
 #define _GNU_SOURCE
 #include <dirent.h>
 #include <elf.h>
@@ -268,7 +269,7 @@ static bool write_instruction(pid_t pid, const struct guard *guard, uint32_t val
     return read_instruction(pid, guard, &actual) && actual == value;
 }
 
-static bool apply_guards(pid_t pid, const struct guard guards[GUARD_COUNT])
+static bool apply_guards(pid_t pid, const struct guard guards[GUARD_COUNT], bool release)
 {
     bool all_stock = true;
     bool all_awake = true;
@@ -280,32 +281,34 @@ static bool apply_guards(pid_t pid, const struct guard guards[GUARD_COUNT])
         all_stock &= word == guards[i].stock;
         all_awake &= word == guards[i].awake;
     }
-    if (all_awake) {
-        puts("Keep-awake already active");
+    if (release ? all_stock : all_awake) {
+        puts(release ? "Stock sleep guards already active" : "Keep-awake already active");
         return true;
     }
-    if (!all_stock) {
-        fprintf(stderr, "Live instructions do not match stock sleep guards\n");
+    if (!(release ? all_awake : all_stock)) {
+        fprintf(stderr, "Live instructions do not match the %s sleep guards\n", release ? "keep-awake" : "stock");
         return false;
     }
     for (size_t i = 0; i < GUARD_COUNT; i++) {
-        if (!write_instruction(pid, &guards[i], guards[i].awake)) {
-            fprintf(stderr, "Could not verify %s change; restoring stock instructions\n", guards[i].name);
+        const struct guard *guard = &guards[i];
+        if (!write_instruction(pid, guard, release ? guard->stock : guard->awake)) {
+            fprintf(stderr, "Could not verify %s change; restoring previous instructions\n", guard->name);
             for (size_t count = i + 1; count > 0; count--) {
-                const struct guard *guard = &guards[count - 1];
-                if (!write_instruction(pid, guard, guard->stock)) {
+                guard = &guards[count - 1];
+                if (!write_instruction(pid, guard, release ? guard->awake : guard->stock)) {
                     fprintf(stderr, "Could not restore %s\n", guard->name);
                 }
             }
             return false;
         }
     }
-    puts("Verified all three app_boot keep-awake guards in RAM");
+    puts(release ? "Verified all three stock app_boot sleep guards in RAM"
+                 : "Verified all three app_boot keep-awake guards in RAM");
     return true;
 }
 
 static bool patch_process(pid_t pid, const char *path, const struct stat *expected,
-                          const struct guard guards[GUARD_COUNT])
+                          const struct guard guards[GUARD_COUNT], bool release)
 {
     if (ptrace(PTRACE_ATTACH, pid, NULL, NULL) == -1) {
         perror("attach app_boot");
@@ -322,7 +325,7 @@ static bool patch_process(pid_t pid, const char *path, const struct stat *expect
         current.st_dev != expected->st_dev || current.st_ino != expected->st_ino) {
         fprintf(stderr, "Could not verify the stopped app_boot process\n");
     } else {
-        applied = apply_guards(pid, guards);
+        applied = apply_guards(pid, guards, release);
     }
     if (ptrace(PTRACE_DETACH, pid, NULL, NULL) == -1) {
         perror("detach app_boot");
@@ -334,8 +337,9 @@ static bool patch_process(pid_t pid, const char *path, const struct stat *expect
 int main(int argc, char **argv)
 {
     bool check = argc == 3 && strcmp(argv[1], "--check") == 0;
-    if (argc != 1 && !check) {
-        fprintf(stderr, "Usage: %s [--check app_boot]\n", argv[0]);
+    bool release = argc == 2 && strcmp(argv[1], "--release") == 0;
+    if (argc != 1 && !check && !release) {
+        fprintf(stderr, "Usage: %s [--release | --check app_boot]\n", argv[0]);
         return 2;
     }
     pid_t pid = 0;
@@ -367,5 +371,5 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < GUARD_COUNT; i++) {
         printf("%s guard at %#" PRIx32 "\n", guards[i].name, guards[i].address);
     }
-    return check || patch_process(pid, path, &info, guards) ? 0 : 1;
+    return check || patch_process(pid, path, &info, guards, release) ? 0 : 1;
 }

@@ -10,7 +10,8 @@ SCRIPTS = ROOT / "tools/src"
 ONVIF_SOURCE = ROOT / "vendor/sources/onvif_simple_server.tar.gz"
 
 COMMON_PROGRAMS = (
-    "dropbearmulti", "onvif_cgi_httpd", "onvif_simple_server", "rtsp_server", "wsd_simple_server",
+    "dropbearmulti", "onvif_cgi_httpd", "onvif_notify_server", "onvif_simple_server", "rtsp_server",
+    "wsd_simple_server",
 )
 
 
@@ -27,9 +28,9 @@ class Model(NamedTuple):
 
 MODELS = {
     "1k": Model("mipsel", "LSC Outdoor Camera", "Ingenic T23", "LSC-T23", "wlan0", 1920, 1080,
-                COMMON_PROGRAMS + ("aic_filter", "onvif_notify_server", "patch_stone_main")),
+                COMMON_PROGRAMS + ("aic_filter", "patch_stone_main")),
     "2k": Model("armel", "LSC Solar 2K", "Anyka AK3918AV130", "LSC-AK3918", "iot0", 2304, 1296,
-                COMMON_PROGRAMS + ("ak3918_keep_awake",)),
+                COMMON_PROGRAMS + ("ak3918_keep_awake", "ak3918_motion")),
 }
 
 
@@ -89,12 +90,10 @@ adv_synology_nvr=0
         profiles.append((640, 360, "sub_ch"))
     for index, (width, height, path) in enumerate(profiles):
         config += f"name=Profile_{index}\nwidth={width}\nheight={height}\nurl=rtsp://%s:8554/{path}\n"
-        if model == "1k":
-            config += "snapurl=http://%s:8899/snapshot.jpg\n"
+        config += "snapurl=http://%s:8899/snapshot.jpg\n"
         config += "type=H264\naudio_encoder=NONE\naudio_decoder=NONE\n"
     config += "ptz=0\n"
-    if model == "1k":
-        config += """events=3
+    config += """events=3
 topic=tns1:VideoSource/MotionAlarm
 source_name=Source
 source_type=tt:ReferenceToken
@@ -108,9 +107,7 @@ def copy_onvif_templates(root: Path, model: str) -> None:
     templates = root / "custom/onvif"
     folders = ["device_service_files", "deviceio_service_files", "events_service_files",
                "generic_files", "media2_service_files", "media_service_files",
-               "ptz_service_files", "wsd_files"]
-    if model == "1k":
-        folders.append("notify_files")
+               "notify_files", "ptz_service_files", "wsd_files"]
 
     with tarfile.open(ONVIF_SOURCE) as archive:
         for member in archive:
@@ -132,17 +129,10 @@ def copy_onvif_templates(root: Path, model: str) -> None:
                               ("MaxPasswordLength=\"0\"", "MaxPasswordLength=\"64\"")):
             xml = xml.replace(before, after)
         path.write_text(xml, encoding="ascii")
-    if model == "1k":
-        path = templates / "notify_files/Notify.xml"
-        xml = path.read_text(encoding="ascii")
-        if 'xmlns:tns1="http://www.onvif.org/ver10/topics"' not in xml:
-            xml = xml.replace('xmlns:tt="http://www.onvif.org/ver10/schema">',
-                              'xmlns:tt="http://www.onvif.org/ver10/schema"\n'
-                              '                   xmlns:tns1="http://www.onvif.org/ver10/topics">')
-            path.write_text(xml, encoding="ascii")
-    else:
-        for path in templates.glob("*service_files/*.xml"):
-            xml = path.read_text(encoding="ascii")
-            updated = xml.replace('SnapshotUri="true"', 'SnapshotUri="false"')
-            if updated != xml:
-                path.write_text(updated, encoding="ascii")
+    path = templates / "notify_files/Notify.xml"
+    xml = path.read_text(encoding="ascii")
+    if 'xmlns:tns1="http://www.onvif.org/ver10/topics"' not in xml:
+        xml = xml.replace('xmlns:tt="http://www.onvif.org/ver10/schema">',
+                          'xmlns:tt="http://www.onvif.org/ver10/schema"\n'
+                          '                   xmlns:tns1="http://www.onvif.org/ver10/topics">')
+        path.write_text(xml, encoding="ascii")

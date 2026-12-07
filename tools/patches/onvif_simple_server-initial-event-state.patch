@@ -1,0 +1,24 @@
+diff --git a/onvif_notify_server.c b/onvif_notify_server.c
+index a967aa2..57336e6 100644
+--- a/onvif_notify_server.c
++++ b/onvif_notify_server.c
+@@ -794,6 +794,19 @@ int main(int argc, char **argv)  {
+     pthread_create(&sync_events_pthread, NULL, sync_events_thread, NULL);
+     pthread_detach(sync_events_pthread);
+ 
++    // An input file that already exists means its event starts on; inotify
++    // only reports files created from now on.
++    for (i = 0; i < service_ctx.events_num; i++) {
++        if (service_ctx.events[i].input_file != NULL &&
++                access(service_ctx.events[i].input_file, F_OK) == 0) {
++            sem_memory_wait();
++            subs_evts->events[i].e_time = time(NULL);
++            subs_evts->events[i].is_on = ALARM_ON;
++            sem_memory_post();
++            log_info("File %s already exists", service_ctx.events[i].input_file);
++        }
++    }
++
+     // Wait for events
+     log_info("Listening for events.");
+     while (!exit_main) {
