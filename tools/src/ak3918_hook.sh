@@ -14,6 +14,30 @@ mkdir "$RUN" || exit 0
 log() { echo "$*" >> "$LOGDIR/ak3918.log"; }
 . "$SD/custom/scripts/onvif.sh"
 
+# The Wi-Fi chip can stop getting one traffic class through while it stays
+# associated (issue #3); a reboot makes it associate again. Act only after the
+# router has answered once, so a router that ignores ping never causes a reboot.
+wifi_watchdog() {
+    armed=0 failed=0
+    while sleep 15; do
+        while read -r iface destination gw _; do
+            [ "$iface" = iot0 ] && [ "$destination" = 00000000 ] && [ "$gw" != 00000000 ] && break
+        done < /proc/net/route || continue
+        a=${gw#??????} b=${gw#????} c=${gw#??} d=${gw%??????}
+        router=$((0x$a)).$((0x${b%??})).$((0x${c%????})).$((0x$d))
+        # BusyBox ping -c 1 sends a single packet, so count failed checks.
+        if ping -c 1 -W 3 "$router" >/dev/null 2>&1; then
+            [ "$armed" = 1 ] || log "Watching router $router"
+            armed=1 failed=0
+        elif [ "$armed" = 1 ] && [ $((failed += 1)) -ge 4 ]; then
+            log "Router $router silent for 4 checks at uptime $(cat /proc/uptime), rebooting to rejoin Wi-Fi"
+            sync
+            /sbin/reboot
+            sleep 60
+        fi
+    done
+}
+
 # In the default power mode the stock app sleeps about 25 s after booting.
 # Hold it off for WAKE_SECONDS after the hook starts (at least 10 s, so the
 # motion watcher can raise its event first) and while the motion event is on,
@@ -35,6 +59,7 @@ hold_wake() {
     log "Wake ended at uptime $(cat /proc/uptime)"
     "$BIN/ak3918_keep_awake" --release >> "$LOGDIR/keep-awake.log" 2>&1
 }
+
 hold=0 wake=
 if [ "$KEEP_AWAKE" = 1 ] && [ -x "$BIN/ak3918_keep_awake" ]; then
     {

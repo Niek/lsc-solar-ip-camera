@@ -1,6 +1,7 @@
 """Offline checks for the 1K first-time SD setup; uses a synthetic stone/main."""
 import contextlib
 import io
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -121,6 +122,16 @@ class PrepareSdTests(unittest.TestCase):
             hook = (Path(directory) / "2k/test_shell/lsc.sh").read_text()
             self.assertIn("start_onvif iot0 LSC%20Solar%202K motion\n", hook)
             self.assertIn('"$BIN/ak3918_motion"', hook)
+
+    def test_2k_hook_defines_the_functions_it_starts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            card = Path(directory)
+            self.prepare("2k", card)
+            hook = (card / "test_shell/lsc.sh").read_text()
+            defined = set(re.findall(r"^(\w+)\(\) \{", hook, re.M))
+            started = set(re.findall(r"^\s*(\w+) .*</dev/null.*&$", hook, re.M))
+            self.assertEqual(started, {"wifi_watchdog", "hold_wake"})
+            self.assertLessEqual(started, defined)
 
     @unittest.skipUnless(shutil.which("shellcheck"), "shellcheck not installed")
     def test_camera_scripts_pass_shellcheck(self):
