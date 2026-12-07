@@ -145,6 +145,12 @@ normally. On the checked 1K firmware, the camera can spend up to 15 seconds
 waiting for the card before starting normally. That boot consumes the 1K's
 toolkit startup flag. To use the toolkit again, repeat the 1K first-time setup.
 
+## Experimental 2K frame rate
+
+An optional, volatile [25 fps trial](tools/fps25/README.md) is available for
+the verified 2K firmware. This is a development tool, not an automatic SD
+setting; the standard installation and 1K camera are unchanged.
+
 ## Firmware compatibility
 
 - **1K 3222494**. Toolkit operation tested on Ingenic T23 hardware with
